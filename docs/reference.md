@@ -558,7 +558,7 @@ failed. The bootstrap Job's log is `kubectl -n amp-orbs logs job/substrate-boots
 
 ## Upgrade
 
-This overlay is checked against chart 0.20261118.1813, which `orbs.nix` pins by version and hash.
+This overlay is checked against chart 0.20261127.733, which `orbs.nix` pins by version and hash.
 To upgrade, update the flake input (`nix flake update amp-k3s`) and deploy. To try a new chart,
 run `./update-chart.sh` (or `./update-chart.sh <version>`): it moves `orbs.nix` to the newest
 chart, refills the chart's and the provider `main.js`'s hashes, and renders the manifest, which

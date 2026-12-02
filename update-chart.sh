@@ -31,7 +31,7 @@ cat >"$tmp/flake.nix" <<EOF
         fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
         system.stateVersion = "25.11";
         services.amp-orbs = { enable = true; role = "server"; nodeIP = "192.168.1.10";
-          appsDomain = "apps.example.com"; nas = { server = "192.168.1.5"; path = "/x"; }; };
+          appsDomain = "apps.example.com"; backups.nas = { server = "192.168.1.5"; path = "/x"; }; };
       } ];
     };
   };
