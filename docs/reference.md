@@ -178,6 +178,20 @@ Each machine has a `role` in the module:
   machine boots again; boot it before waking such an orb. The hour is logind's
   `InhibitDelayMaxSec`, which applies to every delay lock on the machine.
 
+  An uploaded snapshot still ties its orb to the machine: atelet keeps the local copy for 24 h
+  (see [Snapshot timing](#snapshot-timing)), so a wake on the same machine is fast and keeps the
+  orb's memory. A wake elsewhere first asks that machine's atelet to give the copy up, and while
+  the machine is off this hangs until the spawn times out (10 minutes), for every orb paused
+  there. So `amp-orbs-forget-burst` on the server deletes the Node of a burst machine that our
+  drain shut down (annotation `amp-orbs/drained-by=shutdown`) once it has been NotReady for
+  5 minutes. Substrate then counts the node as gone and wakes its orbs from the snapshot store,
+  in about 20 s, with their files but not their memory: a memory snapshot restores only on a
+  CPU like the one it was taken on. A machine that comes back within the 5 minutes keeps its
+  Node. Its next boot registers the Node again with its labels and taints (K3s sets both on
+  registration), and atelet deletes the old local copies. A machine that lost power without a
+  drain is not deleted: its snapshots may not be uploaded, so boot it again before waking its
+  orbs.
+
   A suspend would cut the orbs off without a pause, and they would be lost, so
   `amp-orbs-no-sleep` refuses it with a logind block lock, also a desktop's idle suspend: shut a
   burst machine down instead.

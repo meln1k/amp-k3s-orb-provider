@@ -7,7 +7,8 @@
 # - amp-orbs-ckpt-memory lifts memory.high on a checkpoint cgroup;
 # - an orb worker, a Burstable pod, may swap (LimitedSwap);
 # - the burst machine's shutdown drain against the real API, with the kubelet's credentials, and
-#   a stand-in for atelet's metrics page (the real atelet needs Substrate's images);
+#   a stand-in for atelet's metrics page (the real atelet needs Substrate's images); then the
+#   server deletes its NotReady Node, and its next boot registers it again;
 # - the server drops a stale amp-* manifest link before K3s starts.
 # Run it with KVM, as tests/flake.nix says.
 { pkgs }:
@@ -157,6 +158,7 @@ pkgs.testers.runNixOSTest {
       imports = [ (common "server") ];
       services.amp-orbs.appsDomain = "apps.test";
       services.k3s.tokenFile = token;
+      systemd.services.amp-orbs-forget-burst.environment.AFTER = "20";
       # Stand-ins for the credentials of README, step 2.
       systemd.tmpfiles.rules = map (f: "f /var/lib/amp-orbs/${f} 0600 root root - test")
         [ "orb-provider-token" "cloudflare-api-token" "ts-oauth-client-id" "ts-oauth-client-secret" ];
@@ -317,11 +319,22 @@ pkgs.testers.runNixOSTest {
         # Checked after the next boot: the machine powers down milliseconds after the line.
         burst.wait_for_shutdown()
 
-    with subtest("its next boot uncordons it"):
+    with subtest("the server deletes the Node of a burst machine its drain shut down"):
+        server.wait_until_succeeds("! k3s kubectl get node burst", timeout=300)
+        server.succeed("journalctl -u amp-orbs-forget-burst | grep -q 'deleted node burst'")
+
+    with subtest("its next boot registers it again, uncordoned, with its labels"):
         burst.start()
         burst.succeed("journalctl -b -1 -u amp-orbs-shutdown-drain | grep -q 'snapshots uploaded after'")
+        server.wait_until_succeeds("k3s kubectl wait --for=condition=Ready node/burst --timeout=10s", timeout=300)
         server.wait_until_succeeds("[ -z \"$(k3s kubectl get node burst -o jsonpath='{.spec.unschedulable}')\" ]", timeout=300)
-        assert "amp-orbs/drained-by" not in node_json("burst")["metadata"].get("annotations", {})
+        j = node_json("burst")
+        assert "amp-orbs/drained-by" not in j["metadata"].get("annotations", {})
+        for k, v in {"amp-orbs/role": "burst", "amp-orbs/prefer-orbs": "true", "ate.dev/sandboxClass": "gvisor"}.items():
+            assert j["metadata"]["labels"].get(k) == v, j["metadata"]["labels"]
+        # Up again and unmarked, so the server leaves it alone.
+        server.succeed("sleep 40")
+        server.succeed("k3s kubectl get node burst")
 
     with subtest("the server drops a stale manifest link before K3s starts"):
         m = "/var/lib/rancher/k3s/server/manifests"
