@@ -32,7 +32,7 @@ let
             or on (node, resource) (0 * kube_node_status_allocatable)), 0)
         and on (node) (kube_node_status_condition{condition="Ready",status="true"} == 1)
         and on (node) (kube_node_spec_unschedulable == 0)
-        and on (node) kube_node_labels{label_ate_dev_sandbox_class="gvisor"}
+        and on (node) kube_node_labels{label_ate_dev_sandbox_class=~"gvisor|microvm"}
         and on () (max(up{job="amp-scheduler-resources"}) == 1)
       '';
     }

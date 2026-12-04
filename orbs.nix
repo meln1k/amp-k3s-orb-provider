@@ -131,7 +131,10 @@ let
   providerImage = (builtins.head (builtins.filter (c: c.name == "provider")
     (builtins.head (builtins.filter (r: r.kind == "Deployment" && r.metadata.name == "amp-orb-provider") chartResources))
       .spec.template.spec.initContainers)).image;
-  providerJs = import ./provider.nix { inherit lib pkgs fail kubernetesVersion; inherit (cfg) appsDomain; image = providerImage; };
+  providerJs = import ./provider.nix { inherit lib pkgs fail kubernetesVersion; inherit (cfg) appsDomain sandboxClass; image = providerImage; };
+  microvm = import ./microvm.nix { inherit pkgs; };
+  isMicrovm = cfg.sandboxClass == "microvm";
+  setEnv = name: value: at [ "env" ] (named name (e: e // { inherit value; }));
 
   patches = [
     (resource "Deployment" "ate-system" "ate-api-server" [
@@ -206,6 +209,8 @@ let
         (at [ "startupProbe" ] (p: p // { timeoutSeconds = 10; }))
         (at [ "livenessProbe" ] (p: p // { timeoutSeconds = 10; }))
         (at [ "readinessProbe" ] (p: p // { timeoutSeconds = 10; }))
+        # MicroVM workers run our build of ateworker-microvm (microvm.nix).
+        (c: if isMicrovm then setEnv "WORKER_IMAGE" microvm.workerImage c else c)
       ]))
       (pod (at [ "volumes" ] (v: v ++ [{ name = "provider-main"; hostPath = { path = "${providerJs}"; type = "File"; }; }])))
     ])
@@ -225,3 +230,4 @@ let
     else r;
 in
 namespaces ++ map onServer (lib.pipe (map unhook chartResources ++ import ./versitygw.nix { inherit s3; }) patches)
+  ++ lib.optional isMicrovm microvm.sandboxConfig

@@ -6,6 +6,8 @@
 let
   cfg = config.services.amp-orbs;
   server = cfg.role == "server";
+  gvisor = cfg.sandboxClass == "gvisor";
+  microvm = import ./microvm.nix { inherit pkgs; };
   k3s = config.services.k3s.package;
   # The server's credentials and generated keys, root-only (README, step 2).
   stateDir = "/var/lib/amp-orbs";
@@ -102,6 +104,16 @@ in
         the apps machine, and tasks (platform/tasks.yaml), never apps; shut it down when you do not need it.
       '';
     };
+    sandboxClass = lib.mkOption {
+      type = lib.types.enum [ "gvisor" "microvm" ];
+      default = "gvisor";
+      description = ''
+        What orbs run in, the same on every machine. gvisor: Amp's default. microvm (experimental):
+        a Kata guest on Cloud Hypervisor per orb (microvm.nix); every machine needs /dev/kvm.
+        Switching loses the cluster's paused orbs, and K3s sets the node label only when a node
+        registers, so relabel existing nodes by hand (docs/reference.md, MicroVM orbs).
+      '';
+    };
     preferOrbs = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -177,12 +189,13 @@ in
         message = "services.amp-orbs needs Linux 6.7+ or 6.6.23+ (overlayfs lowerdir+); set boot.kernelPackages.";
       }];
 
-      boot.kernel.sysctl = {
+      boot.kernel.sysctl = lib.optionalAttrs gvisor {
         # gVisor mirrors every memory mapping of an orb into one host process.
         "vm.max_map_count" = 4194304;
         # Substrate's kind setup enables these for gVisor pod-to-pod loopback networking.
         "net.ipv4.conf.all.proxy_arp" = 1;
         "net.ipv6.conf.all.proxy_ndp" = 1;
+      } // {
         "fs.inotify.max_user_instances" = 8192;
         "fs.inotify.max_user_watches" = 1048576;
       };
@@ -212,7 +225,7 @@ in
       # allocation then stalls at memory.high: the pause hangs until the provider's 600 s timeout,
       # and the orb is lost on its next resume (docs/reference.md, Paused orbs that hang). Lifting
       # the cap unsticks it within seconds; the pod's memory.max still applies.
-      systemd.services.amp-orbs-ckpt-memory = {
+      systemd.services.amp-orbs-ckpt-memory = lib.mkIf gvisor {
         description = "Lift memory.high on gVisor checkpoint cgroups";
         wantedBy = [ "multi-user.target" ];
         script = ''
@@ -245,7 +258,7 @@ in
         # or the apps machine, whichever scores higher (mostly the one with more free CPU and
         # memory). They also take the tasks namespace's pods, which run nowhere else; they never
         # run apps (no runs-apps label).
-        nodeLabel = [ "ate.dev/sandboxClass=gvisor" ] ++ {
+        nodeLabel = [ "ate.dev/sandboxClass=${cfg.sandboxClass}" ] ++ {
           server = [ "amp-orbs/runs-apps=true" ];
           apps = [ "amp-orbs/role=apps" "amp-orbs/runs-apps=true" ];
           burst = [ "amp-orbs/role=burst" ];
@@ -269,6 +282,9 @@ in
           # off the node's RAM: with none, an orb at its size has nothing to give back, and the
           # worker's memory guard kills it (docs/reference.md, Running out of memory). Needs swap
           # on the machine; with none it changes nothing.
+          # Not for microVM: a guest's RAM is fixed at the orb's size and its own kernel reclaims
+          # and OOM-kills inside it (docs/reference.md, MicroVM orbs).
+        } // lib.optionalAttrs gvisor {
           memorySwap.swapBehavior = "LimitedSwap";
         };
       };
@@ -282,6 +298,36 @@ in
         allowedUDPPorts = [ 8472 ];
       };
     }
+
+    # MicroVM orbs: the worker image, built in microvm.nix, imported into every node's containerd
+    # under the digest reference the provider uses, since no registry serves it.
+    (lib.mkIf (!gvisor) {
+      systemd.services.amp-orbs-microvm-worker = {
+        description = "Import the microVM orb worker image into containerd";
+        after = [ "k3s.service" ];
+        wantedBy = [ "multi-user.target" ];
+        path = [ k3s pkgs.gnugrep ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; Restart = "on-failure"; RestartSec = "10s"; };
+        script = ''
+          until k3s ctr -n k8s.io version >/dev/null 2>&1; do sleep 2; done
+          k3s ctr -n k8s.io images import --digests ${microvm.workerTarball}
+          k3s ctr -n k8s.io images ls -q | grep -qxF ${microvm.workerImage} ||
+            k3s ctr -n k8s.io images tag ${microvm.workerTag} ${microvm.workerImage}
+        '';
+      };
+    })
+    # The guest's assets go into the snapshot gateway's bucket, where the SandboxConfig points
+    # (orbs.nix). The gateway's POSIX backend serves a plain file as an object.
+    (lib.mkIf (!gvisor && server) {
+      systemd.services.amp-orbs-microvm-assets = {
+        description = "Put the microVM guest assets into the snapshot gateway's bucket";
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+        script = lib.concatMapStrings (a: ''
+          install -D -m 644 ${a.source} ${stateDir}/snapshots/amp-orbs/${a.key}
+        '') microvm.assetFiles;
+      };
+    })
 
     # A burst machine's shutdown waits until its orbs are paused and their snapshots are on the
     # server: woken elsewhere, an orb whose snapshot stayed here fails and is deleted. A logind

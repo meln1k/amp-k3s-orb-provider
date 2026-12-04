@@ -2,7 +2,7 @@
 # replaces eight exact strings in its bundled main.js and fails unless each occurs exactly once.
 # orbs.nix mounts the result over the original in the provider container. What each patch is for:
 # docs/reference.md, "Memory snapshots", "Sizing" and "Running out of memory".
-{ lib, pkgs, image, fail, kubernetesVersion, appsDomain }:
+{ lib, pkgs, image, fail, kubernetesVersion, appsDomain, sandboxClass }:
 let
   # main.js from the provider image the chart names, pinned by hash: a new chart's provider
   # fails here first, with the hash to put below once the patches are checked against it. The
@@ -18,7 +18,7 @@ let
     crane export ${image} - | tar -xO opt/amp-orb-provider/main.js > $out
   '';
 
-  # Runs before orbd in every new orb, then hands PID 1 to orbd. gVisor has no OOM killer, so
+  # Runs before orbd in every new orb, then hands PID 1 to orbd. On gVisor, which has no OOM killer,
   # earlyoom stops the largest process while 10% of the orb's memory is still free; every
   # oom_score is 0 under gVisor, so --avoid keeps Amp's and Docker's daemons out of its choice.
   # The orb image has the package available but not installed; the loops retry until apt works
@@ -55,6 +55,7 @@ let
       done
       rm -f /tmp/kubectl
     ) >>/var/log/kubectl-install.log 2>&1 </dev/null &
+  '' + lib.optionalString (sandboxClass == "gvisor") ''
     (
       while ! command -v earlyoom >/dev/null; do
         DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=60 earlyoom ||
@@ -63,6 +64,7 @@ let
       done
       while :; do earlyoom -m 10 -r 3600 --avoid '^(orbd|amp|dockerd|containerd)$'; sleep 5; done
     ) >>/var/log/earlyoom.log 2>&1 </dev/null &
+  '' + ''
     exec /opt/orbd/orbd
   '';
 
@@ -87,6 +89,11 @@ let
     [ ",put=6e5," ",put=6e4," ]
     # Orbs start earlyoom, install kubectl and set up SSH to GitHub, then start orbd.
     [ ''command:["/opt/orbd/orbd"]'' "command:${builtins.toJSON [ "/bin/sh" "-c" start ]}" ]
+  ] ++ lib.optionals (sandboxClass == "microvm") [
+    # MicroVM worker pools, on nodes labelled ate.dev/sandboxClass=microvm (nixos.nix).
+    [ ''sandboxClasses:[{name:"gvisor"}]'' ''sandboxClasses:[{name:"microvm"}]'' ]
+    [ '']:"gvisor"}'' '']:"microvm"}'' ]
+    [ ''operator:"Equal",value:"gvisor"'' ''operator:"Equal",value:"microvm"'' ]
   ];
 
   occurrences = s: js: (builtins.length (builtins.split (lib.escapeRegex s) js) - 1) / 2;
