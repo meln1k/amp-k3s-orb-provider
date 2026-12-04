@@ -138,6 +138,8 @@ amp-k3s.nixosModules.default
 
     # the server:
     appsDomain = "<domain>";
+    # optional provider monitoring: Grafana at grafana.<domain>, running on the server
+    # monitoring.enable = true; # docs/reference.md, Monitoring
     # optional: the apps' SQLite backups, encrypted on an NFS export (docs/reference.md, Backups)
     # backups.nas = { server = "<NAS IPv4>"; path = "<export>"; };
 

@@ -66,6 +66,11 @@ let
     secret tailscale operator-oauth --from-file=client_id=ts-oauth-client-id \
       --from-file=client_secret=ts-oauth-client-secret
     secret cert-manager cloudflare-api-token --from-file=api-token=cloudflare-api-token
+    ${lib.optionalString cfg.monitoring.enable ''
+      [ -e grafana-admin-password ] || openssl rand -base64 32 > grafana-admin-password
+      secret monitoring grafana-admin --from-literal=admin-user=admin \
+        --from-file=admin-password=grafana-admin-password
+    ''}
     ${lib.optionalString (cfg.backups.nas != null) ''
       # Generated once. Without litestream.key the backups on the NAS cannot be read: keep a copy
       # off this machine (README, step 2).
@@ -129,6 +134,10 @@ in
       example = "apps.example.com";
       description = "Server only: the apps' domain, in a zone on Cloudflare.";
     };
+    monitoring.enable = lib.mkEnableOption ''
+      provider-managed cluster monitoring on the server, served at grafana.<appsDomain>.
+      Set on the server only; Prometheus keeps 7 days of metrics on a 10 GiB local volume
+    '';
     backups.nas = lib.mkOption {
       type = lib.types.nullOr (lib.types.submodule {
         options = {
@@ -150,6 +159,9 @@ in
       assertions = [{
         assertion = cfg.preferOrbs -> cfg.role == "burst";
         message = "services.amp-orbs.preferOrbs is for burst machines only.";
+      } {
+        assertion = cfg.monitoring.enable -> server;
+        message = "services.amp-orbs.monitoring.enable is for the server only.";
       } {
         # atelet mounts each orb's rootfs with overlayfs "lowerdir+": 6.7+, or 6.6.23+ (backport).
         assertion = lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.6.23";
@@ -295,6 +307,8 @@ in
           amp-orbs.content = import ./orbs.nix { inherit lib pkgs cfg; kubernetesVersion = k3s.version; };
         } // lib.optionalAttrs (cfg.backups.nas != null) {
           amp-backups.content = import ./backups.nix { inherit (cfg.backups) nas; };
+        } // lib.optionalAttrs cfg.monitoring.enable {
+          amp-monitoring.content = import ./monitoring.nix { inherit (cfg) appsDomain nodeIP; };
         } // lib.mapAttrs' (name: f: lib.nameValuePair "amp-apps-${name}" { source = platform f; }) platformFiles;
         extraFlags = [
           # The API also accepts the Amp ID tokens orbs mint (platform/amp-auth.yaml).
@@ -302,7 +316,10 @@ in
           # Namespace annotations put the apps platform's pods on the apps machine
           # (platform/*.yaml). NodeRestriction is K3s's own default, which this flag replaces.
           "--kube-apiserver-arg=enable-admission-plugins=NodeRestriction,PodNodeSelector,PodTolerationRestriction"
-        ];
+        ] ++ lib.optional cfg.monitoring.enable
+          # Effective pod requests include native sidecars and init containers. The scheduler
+          # authenticates scrapes; only pod interfaces are trusted by the firewall, not the LAN.
+          "--kube-scheduler-arg=bind-address=${cfg.nodeIP}";
       };
       environment.etc."rancher/k3s/amp-auth.yaml" = {
         source = ./platform/amp-auth.yaml;

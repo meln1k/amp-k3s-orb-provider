@@ -361,6 +361,97 @@ cgroup within a second (`journalctl -u amp-orbs-ckpt-memory` lists each one). In
 pause wrote again within 5 s and finished. The pod's `memory.max` still bounds it. Remove the
 service once Substrate stops capping the checkpoint below the sandbox's memory.
 
+## Monitoring
+
+Set `services.amp-orbs.monitoring.enable = true` on the **server** and deploy its NixOS
+configuration normally. Disabled by default. This is part of the **provider distribution**, not
+an apps-platform app: the pinned community `prometheus` and `grafana` charts
+([`monitoring.nix`](../monitoring.nix)) install through K3s's Helm controller in a dedicated
+`monitoring` namespace, with no operator and no CRDs. Grafana, Prometheus and kube-state-metrics
+run on the provider server; node-exporter runs on every node, including tainted burst machines, without
+opening a host port. It adds no permissions to agents or apps. There is no Alertmanager or
+log/event collector. The only apps-platform dependency is the existing Traefik/tailnet entry point.
+
+Open `https://grafana.<appsDomain>` over the tailnet. Traefik serves it with the existing wildcard
+certificate; Prometheus has no Ingress. Log in as `admin` with the password from
+`/var/lib/amp-orbs/grafana-admin-password` on the server (root-only), generated once by
+`amp-orbs-secrets.service` and copied to `monitoring/grafana-admin`. Do not put it in Nix or chat.
+Anonymous access and self-signup are disabled. Grafana stores its database on a 1 GiB local PVC;
+changing the bootstrap password file does not reset the password of an existing Grafana database.
+
+The home dashboard, **Cluster & Orb Capacity**, is provisioned from
+[`monitoring-dashboard.nix`](../monitoring-dashboard.nix), not fetched from Grafana.com:
+
+- Actual host CPU/memory load, and separate per-node requested/allocatable CPU and memory
+  histories. Reservations use the scheduler's **effective pod requests**, including native
+  sidecars and init containers, rather than summing only regular containers.
+- CPU and memory headroom **on each eligible node**, never pooled into a misleading cluster-wide
+  number of free orb slots. NotReady, cordoned and non-gVisor nodes are excluded. This is a
+  resource bound, not a guarantee that affinity, taints, storage or pod-count limits allow a pod.
+- Running workers (including warm workers), Pending workers, unschedulable workers, their pool,
+  age since creation and effective CPU request, plus worker reservations by node and pool.
+  **Workers are not active orbs**, and this is not the provider's internal request queue.
+  Worker panels are cluster-wide; the Node filter applies to host and node capacity panels.
+- Node pressure/NotReady, failed pods, restart history, and scrape health. Empty problem tables
+  are expected when nothing is wrong; always check scrape health before trusting zero counts.
+- Resource-starvation panels: CPU quota throttling for the top 10 pods (weighted across
+  containers), per-node kernel OOM kills over the last hour, and containers whose last
+  termination was `OOMKilled` (including init containers/native sidecars). The latter is a
+  retained reason, not an event count or evidence of a kill within the selected time range.
+- Per-node CPU, memory and I/O pressure-stall information (PSI), expressed as a percentage of
+  wall time. `some` means at least one task was waiting; `full` means all non-idle tasks were
+  stalled (memory and I/O only). These use node-exporter's default pressure collector and
+  require the host kernel to expose `/proc/pressure`. Missing series remain **No data**,
+  not zero pressure, even if the exporter scrape itself succeeds.
+
+CPU throttling is the fraction of quota periods throttled, not CPU utilization or a percentage
+of time lost; pods without CPU quotas may have no CFS metrics. Pod throttling and OOM-reason
+panels are cluster-wide; the Node filter applies to PSI and kernel OOM-kill panels. The chart's
+kubelet/cAdvisor scrape keeps only the CFS period counters, kube-state-metrics supplies
+termination reasons, and node-exporter supplies PSI and kernel OOM counts. These are host and
+container symptoms, not a complete view inside gVisor orbs: an earlyoom kill inside an orb, for
+example, need not terminate its Kubernetes container. No automatic alerts are configured.
+
+Prometheus does not have scheduler event messages. For the actual reason a worker is blocked,
+a cluster admin runs `kubectl -n <namespace> describe pod <pod>` and reads Events: insufficient
+CPU/memory, affinity, taints, image pulls, etc. Pending does not by itself mean insufficient
+resources. The provider's internal orb-request queue is not instrumented by this template.
+
+K3s normally binds the scheduler to loopback. With monitoring enabled, it binds to the server's
+`nodeIP` on **10259**, authenticated with Prometheus's ServiceAccount token. The module does not
+open that port in the LAN firewall: trusted pod interfaces reach it. Because the K3s scheduler
+certificate names loopback, this scrape skips server certificate verification; do not expose
+the port to untrusted networks. Its `/metrics/resources` endpoint supplies effective requests.
+Headroom disappears when that scrape fails, rather than treating missing reservations as free
+capacity. kube-state-metrics watches only the configured workload resources, never Secrets.
+Scrape jobs and recording rules are plain Prometheus configuration in `monitoring.nix`. The
+prometheus chart's own ClusterRole is off (`rbac.create = false`) because it reads every
+ConfigMap; `monitoring.nix` instead lets Prometheus list nodes, read kubelet and scheduler
+metrics, and list pods only in `monitoring`, where it discovers node-exporter. Every Role and
+ClusterRole is read-only. No lasting ServiceAccount token Secret is created: kubelet and
+scheduler scrapes use Prometheus's rotated projected token. The `grafana-host` admission policy rejects
+Ingresses for `grafana.<appsDomain>` in every namespace except `monitoring`, so an app cannot take
+Grafana's login page. Grafana mounts its
+dashboard and datasource configuration directly, with no discovery sidecars, Kubernetes API
+permissions or mounted ServiceAccount token. Ingress NetworkPolicies allow
+monitoring pods to scrape each other and Traefik to reach Grafana, not ordinary apps to query
+Prometheus directly.
+
+Budget about **350m CPU and 704 MiB of memory requests** on the server, plus 20m CPU/32 MiB per
+node for node-exporter (the Prometheus config reloader requests nothing). This reservation reduces room for orbs on
+the server. Prometheus has a 2 GiB memory limit; actual use grows with cluster size. It keeps up
+to **7 days or 8 GB** of samples on a **10 GiB local-path PVC**. These metrics and Grafana's
+database are **not backed up** by the SQLite/Litestream gateway. The dashboard itself is
+reproducible from this repo. Turning the option off stops managing the manifest; it is not an
+uninstall or a data-deletion procedure. Removing the Helm releases and deciding what to do with
+its PVCs is a separate admin action.
+
+To check an installation as cluster admin, inspect `kubectl -n kube-system get helmchart
+amp-prometheus amp-grafana`, `kubectl -n monitoring get pods,pvc,ingress`, and the dashboard's **Telemetry
+health** panel. All scrape jobs should report 1 on healthy online nodes; burst nodes intentionally
+powered off may report failures. The recording-rule and opt-in tests need no KVM:
+`nix build -L ./tests#checks.x86_64-linux.monitoring`. The existing cluster VM tests still need KVM.
+
 ## Apps platform
 
 The same cluster hosts long-running apps next to the orbs, like self-hosted Amp Boxes. An agent
