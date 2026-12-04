@@ -283,7 +283,9 @@ in
       "grafana.ini" = {
         server.root_url = "https://${grafanaHost}";
         users.allow_sign_up = false;
-        "auth.anonymous".enabled = false;
+        # No login needed to view: anyone who reaches this host, including orbs and apps through
+        # Traefik, sees the dashboards and can query Prometheus through Grafana. Changes need admin.
+        "auth.anonymous" = { enabled = true; org_name = "Main Org."; org_role = "Viewer"; };
         dashboards.default_home_dashboard_path = "/var/lib/grafana/dashboards/default/amp-capacity.json";
       };
       ingress = {

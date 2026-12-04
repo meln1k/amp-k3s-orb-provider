@@ -224,6 +224,8 @@ let
   hostBinding = lib.findFirst (r: r.kind == "ValidatingAdmissionPolicyBinding" && r.spec.policyName == "grafana-host") null manifests;
 in
 assert enabled.services.k3s.manifests ? amp-monitoring;
+# Anonymous visitors only view; they must never get an editing role.
+assert grafanaValues."grafana.ini"."auth.anonymous" == { enabled = true; org_name = "Main Org."; org_role = "Viewer"; };
 assert !(disabled.services.k3s.manifests ? amp-monitoring);
 assert builtins.elem "--kube-scheduler-arg=bind-address=192.0.2.10" enabled.services.k3s.extraFlags;
 assert !(builtins.elem "--kube-scheduler-arg=bind-address=192.0.2.10" disabled.services.k3s.extraFlags);

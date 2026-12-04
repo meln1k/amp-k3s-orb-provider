@@ -376,8 +376,11 @@ Open `https://grafana.<appsDomain>` over the tailnet. Traefik serves it with the
 certificate; Prometheus has no Ingress. Log in as `admin` with the password from
 `/var/lib/amp-orbs/grafana-admin-password` on the server (root-only), generated once by
 `amp-orbs-secrets.service` and copied to `monitoring/grafana-admin`. Do not put it in Nix or chat.
-Anonymous access and self-signup are disabled. Grafana stores its database on a 1 GiB local PVC;
-changing the bootstrap password file does not reset the password of an existing Grafana database.
+Viewing needs no login: anonymous visitors are **Viewers** of the dashboards. Log in as `admin`
+only to change anything. Self-signup is disabled. Because Grafana is served through Traefik,
+orbs and apps can also open it anonymously and run read-only PromQL queries through its data
+source: they can see pod, node and worker names and their resource use (no Secrets).
+Grafana stores its database on a 1 GiB local PVC; changing the bootstrap password file does not reset the password of an existing Grafana database.
 
 The home dashboard, **Cluster & Orb Capacity**, is provisioned from
 [`monitoring-dashboard.nix`](../monitoring-dashboard.nix), not fetched from Grafana.com:
