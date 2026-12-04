@@ -138,6 +138,15 @@ in
       provider-managed cluster monitoring on the server, served at grafana.<appsDomain>.
       Set on the server only; Prometheus keeps 7 days of metrics on a 10 GiB local volume
     '';
+    smartMetrics.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Write this machine's disk SMART health, SSD wear and temperature every 15 minutes to
+        /var/lib/amp-orbs-metrics, where monitoring's node-exporter reads them (smart-metrics.nix).
+        Harmless without monitoring.
+      '';
+    };
     backups.nas = lib.mkOption {
       type = lib.types.nullOr (lib.types.submodule {
         options = {
@@ -180,6 +189,22 @@ in
       environment.etc."rancher/k3s/registries.yaml".source = registries;
       # K3s reads it only when it starts.
       systemd.services.k3s.restartTriggers = [ registries ];
+
+      # Read by node-exporter (monitoring.nix) as /host/root/var/lib/amp-orbs-metrics; it runs as
+      # nobody, hence a world-readable directory apart from the root-only stateDir.
+      systemd.services.amp-orbs-smart-metrics = lib.mkIf cfg.smartMetrics.enable {
+        description = "Write disk SMART metrics for node-exporter";
+        serviceConfig = {
+          Type = "oneshot";
+          StateDirectory = "amp-orbs-metrics";
+          StateDirectoryMode = "0755";
+          ExecStart = "${import ./smart-metrics.nix { inherit pkgs; }} \${STATE_DIRECTORY}";
+        };
+      };
+      systemd.timers.amp-orbs-smart-metrics = lib.mkIf cfg.smartMetrics.enable {
+        wantedBy = [ "timers.target" ];
+        timerConfig = { OnBootSec = "2min"; OnUnitActiveSec = "15min"; };
+      };
 
       # Workaround for a Substrate bug: to checkpoint an orb, the gVisor worker moves its sandbox
       # into a cgroup <uid>-_ckpt whose memory.high is the worker's memory limit minus what the pod

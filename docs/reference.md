@@ -406,6 +406,20 @@ The home dashboard, **Cluster & Orb Capacity**, is provisioned from
   stalled (memory and I/O only). These use node-exporter's default pressure collector and
   require the host kernel to expose `/proc/pressure`. Missing series remain **No data**,
   not zero pressure, even if the exporter scrape itself succeeds.
+- Disk space used per local filesystem, and each disk's SMART data: overall health verdict,
+  SSD wear (rated endurance used), spare blocks left, temperature, and media errors (NVMe) or
+  reallocated, pending and uncorrectable sectors (SATA).
+
+Every panel's ⓘ icon explains what it measures and how to read it.
+
+SMART data comes from the host, not a pod: on every machine with the module,
+`amp-orbs-smart-metrics.timer` runs `smartctl` as root 2 minutes after boot and then every 15
+minutes ([`smart-metrics.nix`](../smart-metrics.nix)), skipping sleeping disks rather than
+waking them. It writes `/var/lib/amp-orbs-metrics/smart.prom`, which node-exporter reads through
+its read-only host mount, so no pod gets raw disk access and no port opens. Set
+`services.amp-orbs.smartMetrics.enable = false` on a machine to turn it off. A machine that has not
+yet been upgraded to this module version shows no SMART data. If `smartctl` stops working, the last
+written values stay until it works again.
 
 CPU throttling is the fraction of quota periods throttled, not CPU utilization or a percentage
 of time lost; pods without CPU quotas may have no CFS metrics. Pod throttling and OOM-reason

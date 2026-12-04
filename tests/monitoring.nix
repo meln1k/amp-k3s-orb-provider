@@ -30,6 +30,7 @@ let
     memoryPsi = "Memory pressure — time stalled (PSI)";
     ioPsi = "I/O pressure — time stalled (PSI)";
     oomKilled = "Containers last terminated OOMKilled (not a count)";
+    diskUsed = "Disk space used (per filesystem)";
   };
   series = name: value: { series = name; values = value; };
   # alpha is CPU-constrained, beta memory-constrained. An empty node is valid capacity;
@@ -182,8 +183,53 @@ let
         eval_time = "2m";
         exp_samples = [ ];
       }];
+    } {
+      # One line per device, however often it is mounted (NixOS bind-mounts /nix/store), and
+      # no tmpfs or other virtual filesystems.
+      interval = "1m";
+      input_series = map (f: series ''node_filesystem_${f.m}_bytes{node="alpha",device="${f.d}",fstype="${f.t}",mountpoint="${f.p}"}'' "${toString f.v}x5") (lib.concatMap (f: [ (f // { m = "size"; v = f.size; }) (f // { m = "avail"; v = f.avail; }) ]) [
+        { d = "/dev/nvme0n1p2"; t = "ext4"; p = "/"; size = 400; avail = 100; }
+        { d = "/dev/nvme0n1p2"; t = "ext4"; p = "/nix/store"; size = 400; avail = 100; }
+        { d = "/dev/nvme0n1p1"; t = "vfat"; p = "/boot"; size = 8; avail = 6; }
+        { d = "tmpfs"; t = "tmpfs"; p = "/run"; size = 10; avail = 0; }
+      ]);
+      promql_expr_test = [{
+        expr = q.diskUsed.A;
+        eval_time = "4m";
+        exp_samples = [
+          (sample ''${q.diskUsed.A}{node="alpha",device="/dev/nvme0n1p2"}'' 75)
+          (sample ''${q.diskUsed.A}{node="alpha",device="/dev/nvme0n1p1"}'' 25)
+        ];
+      }];
     }];
   });
+  # The SMART collector against a fake smartctl: an NVMe SSD, a failing SATA SSD whose model has a
+  # quote, and a sleeping disk, with smartctl's problem bits in its exit status. Fields as in 7.5.
+  smartFixtures = pkgs.writeTextDir "fixtures/scan.json" (builtins.toJSON { devices = [
+    { name = "/dev/nvme0"; type = "nvme"; } { name = "/dev/sda"; type = "sat"; } { name = "/dev/sdb"; type = "sat"; }
+  ]; });
+  fakeSmartctl = pkgs.writeShellScript "smartctl" ''
+    case "$*" in *--scan-open*) cat ${smartFixtures}/fixtures/scan.json; exit 0;; esac
+    for a; do last=$a; done
+    case "$last" in
+      /dev/nvme0) echo ${lib.escapeShellArg (builtins.toJSON {
+        device = { name = "/dev/nvme0"; type = "nvme"; }; model_name = "Samsung SSD 980 PRO 1TB";
+        smart_status.passed = true; endurance_used.current_percent = 3; temperature.current = 41;
+        spare_available = { current_percent = 97; threshold_percent = 10; };
+        nvme_smart_health_information_log = { percentage_used = 3; media_errors = 0; };
+      })};;
+      /dev/sda) echo ${lib.escapeShellArg (builtins.toJSON {
+        device = { name = "/dev/sda"; type = "sat"; }; model_name = ''CT500MX500SSD1 "rev"'';
+        smart_status.passed = false; endurance_used.current_percent = 12; temperature.current = 35;
+        ata_smart_attributes.table = map (a: { inherit (a) id; raw.value = a.v; })
+          [ { id = 5; v = 8; } { id = 9; v = 20000; } { id = 197; v = 2; } { id = 198; v = 0; } ];
+      })};;
+      *) echo '{"device":{"name":"/dev/sdb","type":"sat"},"smartctl":{"exit_status":2}}';;
+    esac
+    exit 4
+  '';
+  smartScript = import ../smart-metrics.nix { inherit pkgs; smartctl = fakeSmartctl; };
+  smartDir = "/var/lib/${enabled.systemd.services.amp-orbs-smart-metrics.serviceConfig.StateDirectory}";
   config = enabled: role: (import (pkgs.path + "/nixos/lib/eval-config.nix") {
     inherit pkgs;
     inherit (pkgs.stdenv.hostPlatform) system;
@@ -240,6 +286,21 @@ pkgs.runCommand "amp-monitoring-tests" {
   promtool check rules ${rules} ${queryRules}
   promtool test rules ${tests}
 
+  mkdir smart && ${smartScript} smart
+  promtool check metrics < smart/smart.prom
+  nvme='device="/dev/nvme0",model="Samsung SSD 980 PRO 1TB"' sata='device="/dev/sda",model="CT500MX500SSD1 rev"'
+  diff <(grep -v '^#' smart/smart.prom) - <<EOF
+  amp_smart_healthy{$nvme} 1
+  amp_smart_healthy{$sata} 0
+  amp_smart_endurance_used_percent{$nvme} 3
+  amp_smart_endurance_used_percent{$sata} 12
+  amp_smart_spare_available_percent{$nvme} 97
+  amp_smart_temperature_celsius{$nvme} 41
+  amp_smart_temperature_celsius{$sata} 35
+  amp_smart_media_errors{$nvme} 0
+  amp_smart_media_errors{$sata} 10
+  EOF
+
   export HOME=$TMPDIR
   {
     ${lib.concatMapStrings (r: "helm template ${r.name} ${r.tgz} --namespace monitoring --values ${r.values}\n") releases}
@@ -290,6 +351,8 @@ pkgs.runCommand "amp-monitoring-tests" {
     'any(.[] | select(.kind == "Deployment" and .metadata.name == "amp-monitoring-kube-state-metrics") | .spec.template.spec.containers[0].args;
       any(.[]; . == "--metric-labels-allowlist=pods=[ate.dev/worker-pool],nodes=[ate.dev/sandboxClass]")
       and all(.[]; (startswith("--resources=") | not) or (test("secrets") | not)))'
+  check "node-exporter reads the SMART metrics where the host writes them" \
+    'any(.[] | select(.kind == "DaemonSet") | .spec.template.spec.containers[0].args[]; . == "--collector.textfile.directory=/host/root${smartDir}")'
   check "no pod shares the host network or PID namespace, or opens a host port" \
     'all(.[] | select(.kind == "DaemonSet" or .kind == "Deployment") | .spec.template.spec;
       .hostNetwork != true and .hostPID != true and all(.containers[].ports[]?; .hostPort == null))'

@@ -232,6 +232,9 @@ in
         hostNetwork = false;
         # Host-wide /proc/pressure and vmstat come from the mounted host /proc, not its PID namespace.
         hostPID = false;
+        # Disk SMART metrics the host writes (smart-metrics.nix, nixos.nix), read through the
+        # read-only host root mount.
+        extraArgs = [ "--collector.textfile.directory=/host/root/var/lib/amp-orbs-metrics" ];
         tolerations = [{ operator = "Exists"; }];
         resources = resources "20m" "32Mi" "128Mi";
       };
