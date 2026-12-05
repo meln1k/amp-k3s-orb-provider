@@ -416,7 +416,8 @@ kubectl -n tasks get job/$NAME   # COMPLETIONS, and STATUS Complete or Failed
 kubectl -n tasks logs -l job-name=$NAME --prefix --tail=-1
 ```
 
-All tasks together may request 64 CPU and 96 GiB (`kubectl -n tasks describe quota tasks`). A
+All tasks together may request 78 CPU and 96 GiB (`kubectl -n tasks describe quota tasks`). Size
+parallelism below this ceiling using current node reservations, leaving room for orbs and host activity. A
 failed Job keeps its pods for `kubectl -n tasks logs`; delete it with `kubectl -n tasks delete job
 $NAME` when done.
 

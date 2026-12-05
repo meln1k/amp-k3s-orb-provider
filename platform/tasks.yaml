@@ -27,8 +27,9 @@ spec:
     defaultRequest: {cpu: "1", memory: 1Gi}
     default: {memory: 1Gi}
 ---
-# What all tasks together may reserve; size it to what the task-capable machines hold.
-# Tasks share burst machines with orbs, so leave room for orb workers when sizing this quota.
+# Request ceiling for the task-capable machines (31 + 47 allocatable CPU).
+# This does not reserve spare capacity: size Job parallelism below it to leave room for orbs
+# on burst machines and host activity on task-only machines.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -36,7 +37,7 @@ metadata:
   namespace: tasks
 spec:
   hard:
-    requests.cpu: "64"
+    requests.cpu: "78"
     requests.memory: 96Gi
     limits.memory: 96Gi
     pods: "200"

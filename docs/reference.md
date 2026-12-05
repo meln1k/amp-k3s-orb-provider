@@ -594,11 +594,14 @@ conflicting selector is refused, and any other is added to it. Apps stay off the
 task-only machines the same way, since those lack `amp-orbs/runs-apps=true`. While all
 task-capable machines are off, tasks wait Pending.
 
-The rest matches `apps`, without the serving: Pod Security `restricted`; a quota (64 CPU, 96 GiB
+The rest matches `apps`, without the serving: Pod Security `restricted`; a quota (78 CPU, 96 GiB
 of requests); containers that set nothing get 1 CPU and 1 GiB, with no CPU limit; tasks reach
 each other, Traefik, the cluster's DNS and the internet. The Role `agent` there covers Pods, Jobs,
 ConfigMaps and Secrets, and no Services, Ingresses or volumes. Images come from the same registry;
 every node pulls from it.
+
+The CPU quota matches the current task-capable nodes' combined allocatable CPU (31 + 47), not
+capacity reserved for tasks. Size Job parallelism below it to leave room for orbs and host activity.
 
 Tasks share burst machines with orbs; task-only machines never take orbs. Under CPU contention,
 pods share CPU in proportion to their requests. Tasks have no special priority or CPU limit,
