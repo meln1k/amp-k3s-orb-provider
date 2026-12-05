@@ -95,11 +95,12 @@ in
   options.services.amp-orbs = {
     enable = lib.mkEnableOption "a K3s node for Amp orbs";
     role = lib.mkOption {
-      type = lib.types.enum [ "server" "apps" "burst" ];
+      type = lib.types.enum [ "server" "apps" "burst" "tasks" ];
       description = ''
-        server: the K3s server, with the shared services and orbs. apps: the apps platform and
-        the apps, and orbs when the server is full. burst: orbs when the server is full, like
-        the apps machine, and tasks (platform/tasks.yaml), never apps; shut it down when you do not need it.
+        server: the K3s server, with the shared services and orbs.
+        apps: the apps platform and the apps, and orbs when the server is full. burst: orbs when
+        the server is full, like the apps machine, and tasks, never apps; shut it down when you do not need it.
+        tasks: compute tasks only, never apps or orbs; Kubernetes system pods may still run here.
       '';
     };
     preferOrbs = lib.mkOption {
@@ -173,7 +174,7 @@ in
         message = "services.amp-orbs.monitoring.enable is for the server only.";
       } {
         # atelet mounts each orb's rootfs with overlayfs "lowerdir+": 6.7+, or 6.6.23+ (backport).
-        assertion = lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.6.23";
+        assertion = cfg.role == "tasks" || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.6.23";
         message = "services.amp-orbs needs Linux 6.7+ or 6.6.23+ (overlayfs lowerdir+); set boot.kernelPackages.";
       }];
 
@@ -212,7 +213,7 @@ in
       # allocation then stalls at memory.high: the pause hangs until the provider's 600 s timeout,
       # and the orb is lost on its next resume (docs/reference.md, Paused orbs that hang). Lifting
       # the cap unsticks it within seconds; the pod's memory.max still applies.
-      systemd.services.amp-orbs-ckpt-memory = {
+      systemd.services.amp-orbs-ckpt-memory = lib.mkIf (cfg.role != "tasks") {
         description = "Lift memory.high on gVisor checkpoint cgroups";
         wantedBy = [ "multi-user.target" ];
         script = ''
@@ -237,18 +238,19 @@ in
         serverAddr = lib.mkIf (!server) cfg.serverAddr;
         tokenFile = lib.mkIf (!server) cfg.tokenFile;
         # K3s sets labels and taints when a node registers. Orbs run only where atelet runs, on
-        # nodes with the gvisor label, which every machine has. The apps machine has a
+        # nodes with the gvisor label, which task-only machines lack. The apps machine has a
         # PreferNoSchedule taint, so orbs take it only when the server is full; the apps
         # platform's namespaces tolerate it and put their pods there (platform/*.yaml). Apps
         # themselves (the apps namespace) also run on the server, which has no taint. Burst
         # machines have the same kind of taint, so orbs that do not fit on the server go to them
         # or the apps machine, whichever scores higher (mostly the one with more free CPU and
-        # memory). They also take the tasks namespace's pods, which run nowhere else; they never
-        # run apps (no runs-apps label).
-        nodeLabel = [ "ate.dev/sandboxClass=gvisor" ] ++ {
+        # memory). They never run apps (no runs-apps label). The tasks namespace's pods run on
+        # the burst and task-only machines (runs-tasks label), never on the server or apps machine.
+        nodeLabel = lib.optional (cfg.role != "tasks") "ate.dev/sandboxClass=gvisor" ++ {
           server = [ "amp-orbs/runs-apps=true" ];
           apps = [ "amp-orbs/role=apps" "amp-orbs/runs-apps=true" ];
-          burst = [ "amp-orbs/role=burst" ];
+          burst = [ "amp-orbs/role=burst" "amp-orbs/runs-tasks=true" ];
+          tasks = [ "amp-orbs/role=tasks" "amp-orbs/runs-tasks=true" ];
         }.${cfg.role} ++ lib.optional cfg.preferOrbs "amp-orbs/prefer-orbs=true";
         # A preferOrbs machine has no taint: the scheduler weighs an untolerated PreferNoSchedule
         # taint (3) above a preferred node affinity (2), so with it the label would lose.
@@ -256,6 +258,7 @@ in
           server = [ ];
           apps = [ "amp-orbs/apps=true:PreferNoSchedule" ];
           burst = lib.optional (!cfg.preferOrbs) "amp-orbs/burst=true:PreferNoSchedule";
+          tasks = [ ];
         }.${cfg.role};
         # CPU kept out of what pods can request, for K3s itself (API server, kubelet, containerd)
         # and the host. Orbs request their whole CPU, so without it they could book every core.

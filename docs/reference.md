@@ -198,12 +198,21 @@ Each machine has a `role` in the module:
 
   It also runs tasks, short compute-heavy Jobs such
   as test sweeps (see [Tasks](#tasks)), and never apps: it has no `amp-orbs/runs-apps` label.
+- **tasks:** a K3s agent for compute tasks only. It has `amp-orbs/role=tasks` and
+  `amp-orbs/runs-tasks=true`, but neither `amp-orbs/runs-apps` nor `ate.dev/sandboxClass`, so apps,
+  orb workers and atelet do not select it. Kubernetes system pods and other workloads without
+  restrictive selectors may still run here: this role adds no taint. It has neither the orb
+  checkpoint workaround nor the burst machine's shutdown drain and sleep inhibitor. Tasks follow
+  the normal Kubernetes node-failure and Job retry behavior when this machine goes offline.
 
 K3s adds a machine's labels again each time it starts, but its taints only when the node first
 registers. To change a machine's role later, remove the old label and change its taints with
 `kubectl label` and `kubectl taint` as well, or delete the node and restart K3s on it. An apps
 machine registered before it took orbs keeps its old `NoSchedule` taint; swap it with
 `kubectl taint node <name> amp-orbs/apps=true:NoSchedule- amp-orbs/apps=true:PreferNoSchedule`.
+Before changing an existing orb-capable machine to `tasks`, drain its orbs and preserve their
+snapshots, then remove its old workload labels (including `ate.dev/sandboxClass` and, if present,
+`amp-orbs/runs-apps` and `amp-orbs/prefer-orbs`) and taints. Changing `role` alone does not remove them.
 
 The module sets `nodeIP` on every node to its LAN IPv4 address. Otherwise K3s also records
 the node's IPv6 address, and when the router hands out a new IPv6 prefix, K3s exits on its next
@@ -578,11 +587,12 @@ memory limit equals its 128 MiB request. The quota in `apps.yaml` caps all apps 
 ### Tasks
 
 Short, compute-heavy work, such as a test or simulation sweep, runs as Jobs in the namespace
-`tasks` ([`tasks.yaml`](../platform/tasks.yaml)), on the burst machines only. The namespace
-selects nodes labelled `amp-orbs/role=burst`, which only burst machines have, and an agent cannot
-move a task elsewhere: a conflicting selector is refused, and any other is added to it. Apps stay
-off the burst machines the same way, since those lack `amp-orbs/runs-apps=true`. While every
-burst machine is off, tasks wait Pending.
+`tasks` ([`tasks.yaml`](../platform/tasks.yaml)), on burst and task-only machines, never the
+server or apps machine. The namespace selects nodes labelled `amp-orbs/runs-tasks=true`,
+which the module sets on both task-capable roles, and an agent cannot move a task elsewhere: a
+conflicting selector is refused, and any other is added to it. Apps stay off the burst and
+task-only machines the same way, since those lack `amp-orbs/runs-apps=true`. While all
+task-capable machines are off, tasks wait Pending.
 
 The rest matches `apps`, without the serving: Pod Security `restricted`; a quota (64 CPU, 96 GiB
 of requests); containers that set nothing get 1 CPU and 1 GiB, with no CPU limit; tasks reach
@@ -590,12 +600,13 @@ each other, Traefik, the cluster's DNS and the internet. The Role `agent` there 
 ConfigMaps and Secrets, and no Services, Ingresses or volumes. Images come from the same registry;
 every node pulls from it.
 
-Tasks share the burst machines with orbs. Orbs request their whole CPU, so tasks without a CPU
-limit use only what orbs leave free, and the quota keeps room for orbs that overflow from the
-server. A burst machine's shutdown evicts its task pods first (see [Machine roles](#machine-roles)): their
-Jobs count that as a disruption, not a failure, and run them again on another burst machine,
-from the start, once one is up. The pods get their termination grace period while the orbs
-pause. Not tested yet on a burst machine.
+Tasks share burst machines with orbs; task-only machines never take orbs. Under CPU contention,
+pods share CPU in proportion to their requests. Tasks have no special priority or CPU limit,
+so account for their reservations when leaving room for orb workers. A burst machine's shutdown
+evicts its task pods first (see [Machine roles](#machine-roles)): the skill's Jobs count that as
+a disruption, not a failure, and run them again on another task-capable machine, from the start,
+once there is room. The pods get their termination grace period while the orbs pause.
+Not tested yet on a burst machine.
 
 The registry prunes itself every Sunday at 03:00 UTC. The CronJob `registry-prune` records every
 image the `apps` and `tasks` namespaces still name (pods, Deployments with their rollback

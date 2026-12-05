@@ -1,6 +1,6 @@
 ---
 name: deploying-k3s-apps
-description: Builds, deploys, rolls back and removes long-running apps on the self-hosted K3s cluster, served at https://<app>.$APPS_DOMAIN. Use when asked to deploy, update, roll back, debug or remove an app there, or to give an app a hostname, and runs compute-heavy tasks such as test sweeps on its burst machines.
+description: Builds, deploys, rolls back and removes long-running apps on the self-hosted K3s cluster, served at https://<app>.$APPS_DOMAIN. Use when asked to deploy, update, roll back, debug or remove an app there, or to give an app a hostname, and runs compute-heavy tasks such as test sweeps on its burst and task-only machines.
 ---
 
 # Deploying apps to the K3s cluster
@@ -377,11 +377,11 @@ they start: run `kubectl rollout restart deploy/$APP` after a change.
 ## Compute tasks
 
 Short, CPU-heavy work the user asks to run in the cluster, such as a test or simulation sweep,
-runs as a Job in the namespace `tasks`, on the burst machines, never in `apps`. Build and push
-its image as in Build and push, and set `REF` as in Deploy. While every burst machine is off, its pods stay
-Pending: tell the user to boot one. A shutdown evicts the pods, and the Job
-runs them again from the start, so write results somewhere outside the pod (logs, or the
-internet) as they come.
+runs as a Job in the namespace `tasks`, on burst and task-only machines, never on the server
+or apps machine. Build and push its image as in Build and push, and set `REF` as in Deploy. While
+all task-capable machines are off, its pods stay Pending: tell the user to boot one. A burst
+machine's shutdown evicts its task pods, and the Job runs them again from the start, so write
+results somewhere outside the pod (logs, or the internet) as they come.
 
 ```sh
 NAME=sweep-$(date +%s)

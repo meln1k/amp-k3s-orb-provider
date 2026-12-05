@@ -1,6 +1,7 @@
-# VM test of a real three-machine K3s cluster built from nixos.nix: a server, an apps machine and
-# a burst machine with preferOrbs. It runs offline, so the orbs themselves (Amp's control plane and
-# images) and the apps platform's Helm charts do not start; everything else is the real thing:
+# VM test of a real four-machine K3s cluster built from nixos.nix: a server, an apps machine,
+# a burst machine with preferOrbs and a task-only machine. It runs offline, so the orbs themselves
+# (Amp's control plane and images) and the apps platform's Helm charts do not start; everything
+# else is the real thing:
 # - each machine joins through the module's firewall and gets its labels and taints;
 # - pods land where the namespaces' annotations and the orb workers' affinity send them;
 # - what an agent (amp:<user>) may do, and the ValidatingAdmissionPolicies around it;
@@ -86,7 +87,7 @@ let
         resources.requests = { cpu = "2600m"; memory = "1400Mi"; };
       }];
     };
-    drainTask = pod "tasks" "drain-task" { };
+    drainTask = pod "tasks" "drain-task" { spec.nodeName = "burst"; };
     # Resources shaped like a patched orb worker's (provider.nix): its limit 128 MiB over its
     # request. Beside it one whose limit equals its request, which LimitedSwap gives no swap.
     swapWorker = lib.recursiveUpdate (orbWorker "swap-worker") {
@@ -118,6 +119,14 @@ let
     };
     app = pod "apps" "app" { };
     task = pod "tasks" "task" { };
+    taskOnly = pod "tasks" "task-only" {
+      spec.nodeSelector."kubernetes.io/hostname" = "tasks";
+    };
+    taskOnServer = pod "tasks" "task-on-server" { spec.nodeSelector."kubernetes.io/hostname" = "server"; };
+    appOnTasks = pod "apps" "app-on-tasks" { spec.nodeSelector."kubernetes.io/hostname" = "tasks"; };
+    orbOnTasks = lib.recursiveUpdate (orbWorker "orb-on-tasks") {
+      spec.nodeSelector."kubernetes.io/hostname" = "tasks";
+    };
     registryPod = pod "registry" "probe" { };
     worker = lib.recursiveUpdate (orbWorker "worker") { spec.nodeName = "burst"; };
     svcOk = { apiVersion = "v1"; kind = "Service"; metadata = { name = "ok"; namespace = "apps"; }; spec.ports = [{ port = 80; }]; };
@@ -164,6 +173,7 @@ pkgs.testers.runNixOSTest {
         [ "orb-provider-token" "cloudflare-api-token" "ts-oauth-client-id" "ts-oauth-client-secret" ];
     };
     apps = agent "apps";
+    tasks = agent "tasks";
     burst = {
       imports = [ (agent "burst") ];
       services.amp-orbs.preferOrbs = true;
@@ -196,9 +206,9 @@ pkgs.testers.runNixOSTest {
 
     start_all()
 
-    with subtest("the three machines join and are Ready"):
+    with subtest("the four machines join and are Ready"):
         server.wait_for_unit("k3s")
-        for n in ["server", "apps", "burst"]:
+        for n in ["server", "apps", "burst", "tasks"]:
             server.wait_until_succeeds(f"k3s kubectl get node {n}", timeout=300)
             server.wait_until_succeeds(f"k3s kubectl wait --for=condition=Ready node/{n} --timeout=10s", timeout=300)
         server.wait_for_unit("amp-orbs-secrets")
@@ -208,13 +218,14 @@ pkgs.testers.runNixOSTest {
         expect = {
             "server": ({"amp-orbs/runs-apps": "true"}, []),
             "apps": ({"amp-orbs/role": "apps", "amp-orbs/runs-apps": "true"}, ["amp-orbs/apps=true:PreferNoSchedule"]),
-            "burst": ({"amp-orbs/role": "burst", "amp-orbs/prefer-orbs": "true"}, []),
+            "burst": ({"amp-orbs/role": "burst", "amp-orbs/runs-tasks": "true", "amp-orbs/prefer-orbs": "true"}, []),
+            "tasks": ({"amp-orbs/role": "tasks", "amp-orbs/runs-tasks": "true"}, []),
         }
         for n, (labels, taints) in expect.items():
             j = node_json(n)
             got = j["metadata"]["labels"]
-            assert got.get("ate.dev/sandboxClass") == "gvisor", f"{n}: {got}"
-            for k in ["amp-orbs/role", "amp-orbs/runs-apps", "amp-orbs/prefer-orbs"]:
+            assert got.get("ate.dev/sandboxClass") == (None if n == "tasks" else "gvisor"), f"{n}: {got}"
+            for k in ["amp-orbs/role", "amp-orbs/runs-apps", "amp-orbs/runs-tasks", "amp-orbs/prefer-orbs"]:
                 assert got.get(k) == labels.get(k), f"{n}: {k}={got.get(k)}, expected {labels.get(k)}"
             got_taints = sorted(f"{t['key']}={t.get('value', str())}:{t['effect']}" for t in j["spec"].get("taints", [])
                                 if not t["key"].startswith("node.kubernetes.io/"))
@@ -246,11 +257,31 @@ pkgs.testers.runNixOSTest {
         app = json.loads(kc("-n apps get pod app -o json"))
         assert app["spec"]["nodeSelector"] == {"amp-orbs/runs-apps": "true"}, app["spec"].get("nodeSelector")
         assert node_of("apps", "app") in ["server", "apps"]
-        assert node_of("tasks", "task") == "burst"
+        task = json.loads(kc("-n tasks get pod task -o json"))
+        assert task["spec"]["nodeSelector"] == {"amp-orbs/runs-tasks": "true"}, task["spec"].get("nodeSelector")
+        assert node_of("tasks", "task") in ["burst", "tasks"]
         assert node_of("registry", "probe") == "apps"
-        # The API reaches the burst machine's kubelet (port 10250) for exec.
+        # The API reaches each machine's kubelet (port 10250) for exec.
         kc("-n tasks exec task -- true")
         kc("-n tasks delete pod task")
+
+    with subtest("task-only machines accept tasks, while apps, orbs and server tasks stay out"):
+        apply("${manifests.taskOnly}")
+        assert node_of("tasks", "task-only") == "tasks"
+        for ns, name, manifest in [
+            ("apps", "app-on-tasks", "${manifests.appOnTasks}"),
+            ("amp-orbs", "orb-on-tasks", "${manifests.orbOnTasks}"),
+            ("tasks", "task-on-server", "${manifests.taskOnServer}"),
+        ]:
+            apply(manifest)
+            server.wait_until_succeeds(
+                f"k3s kubectl -n {ns} get events --field-selector involvedObject.name={name},reason=FailedScheduling -o jsonpath='{{.items[*].message}}' | grep -q 'affinity/selector'",
+                timeout=60)
+            assert not kc(f"-n {ns} get pod {name} -o jsonpath='{{.spec.nodeName}}'").strip()
+            kc(f"-n {ns} delete pod {name}")
+        kc("-n tasks delete pod task-only")
+        tasks.fail("systemctl cat amp-orbs-ckpt-memory.service")
+        tasks.fail("systemctl cat amp-orbs-shutdown-drain.service")
 
     with subtest("an agent gets its Roles and nothing else"):
         kc("-n apps create rolebinding amp-test --role=agent --user=amp:user_test")

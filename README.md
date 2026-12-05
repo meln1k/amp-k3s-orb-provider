@@ -2,6 +2,7 @@
 
 Run [Amp orbs](https://ampcode.com/docs/orbs/self-hosted) on your own NixOS machines: a K3s
 cluster of one server, one apps machine and any number of burst machines, such as a homelab.
+Optional task-only machines add compute capacity without hosting apps or orbs.
 The apps platform runs only on the apps machine, so a cluster without one never serves apps. Threads on this provider run in gVisor sandboxes
 on your hardware. A paused orb keeps its memory, so its processes are still running when you
 come back; its snapshot is stored on the server's disk. The cluster only
@@ -40,7 +41,7 @@ use `sudo k3s kubectl`.
 
 1. **The machines** and the role of each: one `server` (the control plane, the shared services
    and orbs), one `apps` machine (the apps platform and the apps, and orbs when the server is full), and any number of
-   `burst` machines (orbs when the server is full, and compute tasks; they may be shut down). And how to get a root
+   `burst` machines (orbs when the server is full, and compute tasks; they may be shut down) or `tasks` machines (compute tasks without apps or orbs). And how to get a root
    shell on each: this thread running on it, or SSH (host, user, and a key the user puts
    in your workspace or a public key of yours they add to `/root/.ssh/authorized_keys`).
 2. **Their NixOS configuration**: the flake that builds each machine, where it lives, and how
@@ -69,6 +70,8 @@ Each machine needs NixOS on x86_64, **kernel 6.7+ or 6.6.23+** (the module refus
 or more (`free -g` shows 15): each running orb reserves its size plus 128 MiB. The module opens
 6443/tcp, 10250/tcp and 8472/udp for the other machines; on a machine with a public IP, block
 them in its provider's firewall.
+
+Task-only machines (`role = "tasks"`) need memory sized for their jobs rather than orbs and do not require the orb-specific kernel version above.
 
 `nodeIP` is the IPv4 address the other machines reach it at: its LAN address at home (on the
 default route, `ip -4 route get 1.1.1.1`, not a virbr0, docker0 or tailscale0 address), its public
@@ -123,7 +126,7 @@ starts. Amp cannot rename a type; the user adds the right one and removes the wr
 ### 4. Install
 
 Add this repo to the user's flake and the module to each machine, then deploy the server first,
-then the apps machine, then the burst machines, the way the user deploys (`nixos-rebuild switch`, or commit and push for an auto-upgrade):
+then the apps machine, then the burst and task-only machines, the way the user deploys (`nixos-rebuild switch`, or commit and push for an auto-upgrade):
 
 ```nix
 # flake.nix inputs
@@ -133,7 +136,7 @@ amp-k3s.nixosModules.default
 {
   services.amp-orbs = {
     enable = true;
-    role = "server";  # or "apps" or "burst"
+    role = "server";  # or "apps", "burst" or "tasks"
     nodeIP = "<its IPv4>";
 
     # the server:
@@ -177,7 +180,7 @@ deploy upgrades.
 
    ```sh
    kubectl -n apps create rolebinding amp-<Amp username> --role=agent --user=amp:<Amp user ID>
-   # Compute tasks on the burst machines (docs/reference.md, Tasks).
+   # Compute tasks on the burst and task-only machines (docs/reference.md, Tasks).
    kubectl -n tasks create rolebinding amp-<Amp username> --role=agent --user=amp:<Amp user ID>
    # Read-only view of the machines (kubectl get nodes, kubectl top node).
    kubectl create clusterrolebinding amp-<Amp username>-nodes --clusterrole=amp-agent-nodes --user=amp:<Amp user ID>
