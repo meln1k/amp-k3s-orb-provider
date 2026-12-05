@@ -68,6 +68,8 @@ let
     exec /opt/orbd/orbd
   '';
 
+  mibPerGiB = toString (if sandboxClass == "microvm" then 1032 else 1024);
+
   patches = [
     # Pauses save process memory too, so processes keep running after a resume.
     [ ''preferredFidelity:"SNAPSHOT_FIDELITY_ROOTFS"'' ''preferredFidelity:"SNAPSHOT_FIDELITY_MEMORY"'' ]
@@ -76,8 +78,12 @@ let
     # Worker pods request the orb's memory plus 128 MiB instead of plus 1 GiB (memoryRequestGi,
     # which is memoryGi unless an orb type sets it lower), and get 128 MiB more as their limit:
     # the kubelet's LimitedSwap gives no swap to a container whose limit equals its request.
-    [ "`\${i.memoryGi+1}Gi`" "`\${i.memoryGi*1024+256}Mi`" ]
-    [ "`\${i.memoryRequestGi+1}Gi`" "`\${i.memoryRequestGi*1024+128}Mi`" ]
+    # A microVM worker also books 4 MiB + 8 MiB per GiB of each orb's size for cloud-hypervisor,
+    # virtiofsd and page tables, and keeps 64 MiB of its limit for itself (actorOverhead and
+    # memoryReservedBytes in Substrate's cmd/ateworker-microvm), so its pods grow 8 MiB per GiB
+    # more: with 1024 MiB per GiB, an xxlarge orb would not fit its own worker.
+    [ "`\${i.memoryGi+1}Gi`" "`\${i.memoryGi*${mibPerGiB}+256}Mi`" ]
+    [ "`\${i.memoryRequestGi+1}Gi`" "`\${i.memoryRequestGi*${mibPerGiB}+128}Mi`" ]
     # Worker pods request the orb's whole CPU, its limit, instead of 1 CPU: compilers and browsers
     # keep orbs busy, and a node that admits more orb CPU than it has slows every orb down.
     [ ''requests:{cpu:"1",memory:e}'' ''requests:{cpu:String(i.cpu),memory:e}'' ]
