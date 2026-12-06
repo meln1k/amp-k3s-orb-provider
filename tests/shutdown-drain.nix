@@ -1,7 +1,7 @@
 # VM test of a burst machine's shutdown drain (shutdown-drain/) with the real unit, logind and
 # systemd. K3s is a stub that keeps the node, its orb workers and task pods in files under
-# /var/lib/fake. tests/cluster.nix runs the same drain against a real cluster. Run it with KVM,
-# as tests/flake.nix says.
+# /var/lib/fake; atelet's metric is a file served on 127.0.0.1:9090. tests/cluster.nix runs the
+# same drain against a real cluster. Run it with KVM, as tests/flake.nix says.
 { pkgs }:
 let
   fake = "/var/lib/fake";
@@ -9,6 +9,13 @@ let
     PATH=${pkgs.lib.makeBinPath [ pkgs.jq pkgs.coreutils pkgs.gnugrep ]}
     s=${fake}
     echo "$*" >> $s/log
+    if [ "$1" = crictl ]; then
+      case "$*" in
+        *"pods --namespace ate-system --name atelet"*) echo atelet0 ;;
+        *inspectp*) echo '{"status":{"network":{"ip":"127.0.0.1"}}}' ;;
+      esac
+      exit 0
+    fi
     case "$*" in
       *"get node turing -o json"*)
         jq -n --arg a "$(cat $s/annotation)" --argjson u "$(cat $s/unschedulable)" \
@@ -48,20 +55,31 @@ pkgs.testers.runNixOSTest {
       path = [ pkgs.openssl ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
-        mkdir -p /var/lib/rancher/k3s/agent ${fake}
+        mkdir -p /var/lib/rancher/k3s/agent ${fake}/www
         cd /var/lib/rancher/k3s/agent
         [ -e client-kubelet.crt ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
           -keyout client-kubelet.key -out client-kubelet.crt -subj "/O=system:nodes/CN=system:node:turing" -days 1
         cd ${fake}
         [ -e annotation ] && exit 0
         echo shutdown > annotation; echo true > unschedulable; : > workers; : > tasks; : > log
+        echo 'atelet_snapshot_undurable_age_max_seconds{otel_scope_name="atelet"} 0' > www/metrics
+        # Many KB after it, as atelet's real page has.
+        seq 20000 | sed 's/^/# padding /' >> www/metrics
       '';
+    };
+    systemd.services.fake-atelet = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "fake-cluster.service" ];
+      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server 9090 --bind 127.0.0.1 --directory ${fake}/www";
     };
   };
 
   testScript = ''
     def state(name):
         return turing.succeed(f"cat ${fake}/{name}").strip()
+
+    def metric(age):
+        turing.succeed(f"echo 'atelet_snapshot_undurable_age_max_seconds{{otel_scope_name=\"atelet\"}} {age}' > ${fake}/www/metrics; seq 20000 | sed 's/^/# padding /' >> ${fake}/www/metrics")
 
     def armed():
         turing.wait_until_succeeds("systemd-inhibit --list --no-legend | grep -q 'amp-orbs.*shutdown.*delay'", timeout=90)
@@ -109,8 +127,9 @@ pkgs.testers.runNixOSTest {
         assert turing.succeed("systemctl show -p MainPID --value amp-orbs-shutdown-drain").strip() == pid
         turing.succeed(": > ${fake}/workers")
 
-    with subtest("a shutdown waits for the orbs to pause, then goes on"):
+    with subtest("a shutdown waits for the orbs to pause and their snapshots to upload"):
         turing.succeed("echo w1 > ${fake}/workers; echo w2 >> ${fake}/workers; echo t1 > ${fake}/tasks")
+        metric(40)
         turing.execute("systemctl poweroff --no-block")
         turing.wait_until_succeeds("[ $(cat ${fake}/unschedulable) = true ]", timeout=60)
         assert state("annotation") == "shutdown"
@@ -120,11 +139,15 @@ pkgs.testers.runNixOSTest {
         turing.screenshot("pausing")
         turing.succeed("sleep 15")  # still up while workers remain
         turing.succeed(": > ${fake}/workers")
+        turing.wait_until_succeeds("journalctl -u amp-orbs-shutdown-drain | grep -q 'waiting for their snapshots'", timeout=30)
+        on_screen("Uploading snapshots: the oldest has waited 40 s")
+        turing.screenshot("uploading")
+        turing.succeed("sleep 15")  # still up while a snapshot waits
+        metric(0)
         turing.wait_for_shutdown()
 
     with subtest("the next boot uncordons the node"):
         turing.start()
-        turing.succeed("journalctl -b -1 -u amp-orbs-shutdown-drain | grep -q 'orbs paused after .* s; shutting down'")
         turing.wait_until_succeeds("journalctl -b -u amp-orbs-shutdown-drain | grep -q 'uncordoned turing'")
         assert state("unschedulable") == "false"
         armed()

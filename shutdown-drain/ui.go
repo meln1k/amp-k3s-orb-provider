@@ -20,6 +20,7 @@ type phase int
 const (
 	phaseTasks phase = iota
 	phasePause
+	phaseUpload
 	phaseDone
 	phaseCancelled
 )
@@ -38,6 +39,8 @@ type status struct {
 	workers []worker // every orb worker seen on the node since the drain began
 	apiDown bool     // the last worker listing failed
 	forced  bool     // workers were deleted after deleteAfter
+	age     int      // seconds the oldest snapshot has waited for its upload, -1 unknown
+	zeros   int      // zero readings of age in a row
 	note    string   // why the drain went on without finishing a step
 }
 
@@ -193,6 +196,14 @@ func (m model) View() tea.View {
 		}
 	}
 
+	uploading := "Uploading snapshots: waiting for atelet"
+	switch {
+	case st.age > 0:
+		uploading = fmt.Sprintf("Uploading snapshots: the oldest has waited %d s", st.age)
+	case st.age == 0:
+		uploading = fmt.Sprintf("Uploading snapshots: checking they are all on the server (%d/%d)", st.zeros, zerosNeeded)
+	}
+	step(phaseUpload, "Upload snapshots", uploading, "Uploaded snapshots")
 	step(phaseDone, "Shut down", "Shutting down", "Shutting down")
 	line("")
 
@@ -201,11 +212,11 @@ func (m model) View() tea.View {
 		line(yellow.Render("Shutdown cancelled.") + " Going back to the desktop.")
 	case phaseDone:
 		if st.note == "" {
-			line(green.Render(fmt.Sprintf("All orbs paused after %d s. Shutting down.", int(el.Seconds()))))
+			line(green.Render(fmt.Sprintf("All orbs paused and uploaded after %d s. Shutting down.", int(el.Seconds()))))
 		}
 	default:
-		line(yellow.Render("Orbs on this machine are being paused."))
-		line(yellow.Render("Please do not switch it off."))
+		line(yellow.Render("Orbs on this machine are being paused and their snapshots"))
+		line(yellow.Render("uploaded to the server. Please do not switch it off."))
 		if st.forced {
 			line(red.Render("Orbs not paused after 10 minutes are being stopped."))
 		}

@@ -290,16 +290,15 @@ in
       };
     }
 
-    # A burst machine's shutdown waits until its orbs are paused: their snapshots stay on its
-    # disk, and the orbs wake again once it is back. A logind delay lock holds the shutdown while
-    # shutdown-drain/ cordons the node and waits. The kubelet's graceful node shutdown stays off
-    # (K3s's default): the drain has the provider pause the orbs, shows its progress on the
-    # console and uncordons a node whose shutdown was cancelled (docs/reference.md, Machine
-    # roles). The drain goes on without the orbs after 20 minutes, so 30 is its ceiling.
+    # A burst machine's shutdown waits until its orbs are paused and their snapshots are on the
+    # server: woken elsewhere, an orb whose snapshot stayed here fails and is deleted. A logind
+    # delay lock holds the shutdown while shutdown-drain/ cordons the node and waits; the
+    # kubelet's own graceful shutdown is off, since it stops atelet, which uploads, minutes after
+    # the orbs pause (docs/reference.md, Machine roles).
     (lib.mkIf (cfg.role == "burst") {
-      services.logind.settings.Login.InhibitDelayMaxSec = "30min";
+      services.logind.settings.Login.InhibitDelayMaxSec = "1h";
       systemd.services.amp-orbs-shutdown-drain = {
-        description = "Pause this machine's orbs before it shuts down";
+        description = "Pause this machine's orbs and upload their snapshots before it shuts down";
         wantedBy = [ "multi-user.target" ];
         after = [ "k3s.service" ];
         environment = {
@@ -375,6 +374,41 @@ in
       networking.firewall.allowedTCPPorts = [ 6443 ];
       # The kubelet mounts the NAS for the backup gateway (backups.nix).
       boot.supportedFilesystems = lib.mkIf (cfg.backups.nas != null) [ "nfs" ];
+
+      # A burst machine whose drain finished stays in the cluster as a NotReady node, and an orb
+      # paused there keeps its local snapshot on it (atelet's 24 h detach delay). Waking that orb
+      # elsewhere then first asks the machine's atelet to give the snapshot up, which hangs until
+      # the spawn times out. Once a machine our drain shut down has been NotReady for a while,
+      # delete its Node: Substrate then counts the node as gone and restores its orbs from the
+      # snapshot store, files only (docs/reference.md, Machine roles). Its next boot registers
+      # it again, with its labels and taints, and atelet drops the old local copies.
+      systemd.services.amp-orbs-forget-burst = {
+        description = "Delete the Node of a burst machine that shut down";
+        after = [ "k3s.service" ];
+        wantedBy = [ "multi-user.target" ];
+        # Seconds NotReady before the Node goes; the VM test shortens it.
+        environment.AFTER = lib.mkDefault "300";
+        path = [ k3s pkgs.jq ];
+        script = ''
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          while :; do
+            kubectl get nodes -l amp-orbs/role=burst -o json 2>/dev/null | jq -r --argjson after "$AFTER" '
+              .items[]
+              | select(.metadata.annotations["amp-orbs/drained-by"] == "shutdown")
+              | (.status.conditions[] | select(.type == "Ready")) as $r
+              | select($r.status != "True" and now - ($r.lastTransitionTime | fromdateiso8601) >= $after)
+              | "\(.metadata.name) \(.metadata.resourceVersion)"' |
+              while read -r name version; do
+                # Only the Node as read: not one that came back meanwhile.
+                printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"%s"}}' "$version" |
+                  kubectl delete --raw "/api/v1/nodes/$name" -f - >/dev/null &&
+                  echo "deleted node $name, NotReady for $AFTER s after its shutdown drain"
+              done
+            sleep 30
+          done
+        '';
+        serviceConfig.Restart = "always";
+      };
 
       systemd.tmpfiles.rules = [ "d ${stateDir} 0700 root root -" ];
       systemd.services.amp-orbs-secrets = {

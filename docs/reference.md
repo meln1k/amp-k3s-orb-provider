@@ -18,14 +18,14 @@ container mounts the result from the server's Nix store. The root-only
 - Postgres: a 5 GiB volume instead of 500 GiB; requests 250m CPU and 512 MiB instead of 2 CPU
   and 1 GiB; limits 2 CPU and 1 GiB instead of 16 CPU and 2 GiB.
 - `ate-api-server` and `ate-idp-server`: 2 replicas become 1.
-- Snapshots: stay on the disk of the node the orb paused on; atelet does not upload them (see
-  [Snapshot store](#snapshot-store)). The few uploads Substrate still makes go to an in-cluster
-  [Versity S3 Gateway](https://github.com/versity/versitygw) instead of AWS, which stores each
-  object as a plain file on the server's disk; they run one at a time with more time each.
+- Snapshots: go to an in-cluster [Versity S3 Gateway](https://github.com/versity/versitygw)
+  instead of AWS. It stores each object as a plain file on the server's disk (see
+  [Snapshot store](#snapshot-store)).
 - atelet: the EKS image credential provider is removed, so the public images are pulled
-  anonymously.
+  anonymously. Snapshot uploads run one at a time with more time each, and the local copy is
+  kept for a day (see [Snapshot timing](#snapshot-timing)).
 - Memory snapshots: the build patches two settings in the provider's code, so a pause
-  saves process memory too and returns once the snapshot is on the node (see
+  saves process memory too and returns before the upload (see
   [Memory snapshots](#memory-snapshots)).
 - Worker size: the same patch has each orb's worker pod request its memory plus 128 MiB instead
   of plus 1 GiB, with a limit 128 MiB higher (so it may swap), and request its whole CPU, its limit, instead of 1 CPU (see [Sizing](#sizing)).
@@ -115,8 +115,9 @@ provider then deletes it with its snapshots, so give orbs a size with room to sp
 [Running out of memory](#running-out-of-memory).
 
 A paused orb's snapshot holds the memory it uses as well as its file changes. Each paused orb
-keeps its latest snapshot on its node, uncompressed, about 1 to 3 GB for a paused `small` orb
-(see [Snapshot store](#snapshot-store)).
+keeps its latest snapshot on its node for a day (see [Snapshot timing](#snapshot-timing)) and
+its two newest in the snapshot store: a pause deletes the snapshot before the previous one. On
+the [Performance](#performance) test, an orb holding 1 GiB took about 2 × 1.4 GB in the store.
 
 ### Machine roles
 
@@ -148,10 +149,10 @@ Each machine has a `role` in the module:
   burst machine keeps its taint (`kubectl taint node <name> amp-orbs/burst=true:PreferNoSchedule-`),
   and one that drops `preferOrbs` keeps the label (`kubectl label node <name> amp-orbs/prefer-orbs-`).
 
-  Its shutdown waits, up to 30 minutes, until its orbs are paused. Their snapshots stay on its disk
-  (see [Snapshot store](#snapshot-store)), so they wake again once it is back, and not before:
-  while it is off, a message to such a thread finds its orb unreachable. The kubelet's graceful
-  node shutdown stays off (K3s's default), so it cannot kill orb workers before they pause.
+  Its shutdown waits, up to an hour, until its orbs are paused and their snapshots are on the
+  server: a snapshot that stays only on the burst machine makes waking that orb elsewhere fail,
+  which deletes it (see [Snapshot store](#snapshot-store)). The kubelet's own graceful shutdown
+  is off on burst machines, since it stops atelet, which uploads, minutes after the orbs pause.
   Instead `amp-orbs-shutdown-drain` ([`shutdown-drain/`](../shutdown-drain), in Go) holds a logind
   delay lock; when a shutdown or reboot starts, before any unit stops, it:
 
@@ -162,22 +163,34 @@ Each machine has a `role` in the module:
   - waits for the orb workers to go: the provider counts a cordoned node as draining, pauses its
     orbs and deletes their workers. Workers still there after 10 minutes are deleted, and each
     pauses its orb as it exits; after 20, also while the cluster does not answer, it goes on
-    without them; then it releases the lock.
+    without them;
+  - waits until atelet's `atelet_snapshot_undurable_age_max_seconds`, the age of its oldest
+    snapshot not yet uploaded, reads 0 three times in a row, then releases the lock. If the
+    metric cannot be read for 3 minutes, it logs an error and lets the shutdown go on.
 
   It shows its progress on text console 12, which it switches to, as a screen with a step list,
   a progress bar of paused orbs and each worker's state (Bubble Tea, limited to the 16 colours and
-  the characters the console's Terminus font has), and in `journalctl -u amp-orbs-shutdown-drain`.
-  With no orb worker on the machine it lets the shutdown go on within seconds. When the shutdown
-  is cancelled (`shutdown -c`) during the drain, it uncordons the node, switches back to the
-  console that was shown and keeps the lock, so a shutdown right after still drains; after a boot
-  it uncordons the node if the annotation is there. The 30 minutes are logind's
-  `InhibitDelayMaxSec`, which applies to every delay lock on the machine; the drain itself goes on
-  after 20.
+  the characters the console's Terminus font has), and in `journalctl -u amp-orbs-shutdown-drain`. With no orb worker on the machine and nothing left to
+  upload, it lets the shutdown go on after about 15 s. When the shutdown is cancelled
+  (`shutdown -c`) during the drain, it uncordons the node, switches back to the console that was
+  shown and keeps the lock, so a shutdown right after still drains; after a boot it uncordons the
+  node if the annotation is there. An upload cut off anyway, by the hour running out or a power cut, resumes when the
+  machine boots again; boot it before waking such an orb. The hour is logind's
+  `InhibitDelayMaxSec`, which applies to every delay lock on the machine.
 
-  While the machine is off its Node stays, NotReady, and its paused orbs stay pinned to it: a
-  wake asks its atelet for the snapshot, which fails until the machine is back. Do not delete
-  the Node: Substrate would then restore those orbs from the snapshot store, which has no copy
-  of them, and the provider deletes an orb whose restore fails, with its snapshots.
+  An uploaded snapshot still ties its orb to the machine: atelet keeps the local copy for 24 h
+  (see [Snapshot timing](#snapshot-timing)), so a wake on the same machine is fast and keeps the
+  orb's memory. A wake elsewhere first asks that machine's atelet to give the copy up, and while
+  the machine is off this hangs until the spawn times out (10 minutes), for every orb paused
+  there. So `amp-orbs-forget-burst` on the server deletes the Node of a burst machine that our
+  drain shut down (annotation `amp-orbs/drained-by=shutdown`) once it has been NotReady for
+  5 minutes. Substrate then counts the node as gone and wakes its orbs from the snapshot store,
+  in about 20 s, with their files but not their memory: a memory snapshot restores only on a
+  CPU like the one it was taken on. A machine that comes back within the 5 minutes keeps its
+  Node. Its next boot registers the Node again with its labels and taints (K3s sets both on
+  registration), and atelet deletes the old local copies. A machine that lost power without a
+  drain is not deleted: its snapshots may not be uploaded, so boot it again before waking its
+  orbs.
 
   A suspend would cut the orbs off without a pause, and they would be lost, so
   `amp-orbs-no-sleep` refuses it with a logind block lock, also a desktop's idle suspend: shut a
@@ -250,36 +263,32 @@ container's own limit.
 
 ### Snapshot store
 
-Paused orbs stay on the node they paused on, under `/var/lib/ate`, uncompressed: about 1 to 3 GB
-per paused `small` orb. With the chart's settings atelet would upload each one to the snapshot
-store 5 seconds after the pause and drop the local copy after 30 minutes; the overlay sets both
-`--snapshot-upload-delay` and `--snapshot-detach-delay` to 87600h (10 years). atelet has no
-setting for never: both must be above 0, and the upload delay may not exceed the detach delay.
-So:
+Paused orbs live in the `versitygw` pod on the server, one plain file per object under
+`/var/lib/amp-orbs/snapshots` (metadata in extended attributes), next to the 24-hour local
+copies under `/var/lib/ate`. Nothing else holds them: if the server's disk is lost, so is every
+paused orb, so back that directory up (restic or rsync to a NAS works, while nothing pauses) if
+that matters. Use disk encryption such as LUKS: a snapshot holds the orb's memory, tokens
+included. Turn on **Idle Orb Cleanup** for the provider in Amp, or the store only grows: about
+half of orbs are done within an hour, so the store holds roughly the orbs created over the
+cleanup period, each 0.1 to 1.5 GB.
 
-- **A wake goes back to the orb's node** and restores its memory there, in a few seconds, with
-  no download. A memory snapshot restores only on a CPU like the one it was taken on (see
-  [Memory snapshots](#memory-snapshots)), so keeping the orb on its node also keeps its memory.
-- **An orb whose node is off waits for it.** Its wake fails until the node is back.
-- **Nothing else holds a paused orb.** If a node's disk is lost, so is every orb paused on it.
-  Use disk encryption such as LUKS: a snapshot holds the orb's memory, tokens included.
-- **Local copies are never dropped early.** atelet does not delete them when the disk fills.
-  Turn on **Idle Orb Cleanup** for the provider in Amp, or they only grow: about half of orbs are
-  done within an hour, so each node holds roughly the orbs paused on it over the cleanup period.
-- **Some uploads still happen.** When an orb's node has no room for it, or its gVisor worker
-  changed, Substrate detaches the orb: atelet uploads its snapshot then, drops the local copy,
-  and the orb restores on another node from the store, files only when the CPU differs.
+**Outages of the store can delete orbs.** When a wake has no local copy (see
+[Snapshot timing](#snapshot-timing)), atelet downloads the snapshot from the gateway. If that
+download fails, Substrate marks the orb crashed, and the provider deletes it together with every
+snapshot it has in the store; Amp then gives the thread a new, empty orb. With the plugin's default
+of 3 attempts, a 60 s gateway outage during two such wakes deleted both orbs. The overlay therefore
+gives atelet's objectstore plugin 20 attempts (`AWS_MAX_ATTEMPTS`), and the same outage then only
+delayed the wake by about 95 s. Wakes from a local copy do not read the store. A pause during an
+outage takes about 1.5 minutes longer and leaves the snapshot it replaces in the store until the
+orb is deleted.
 
-The store is the `versitygw` pod on the server, one plain file per object under
-`/var/lib/amp-orbs/snapshots` (metadata in extended attributes). It also holds the snapshots
-uploaded before this setting, which their orbs still restore from. A failed download marks the
-orb crashed, and the provider then deletes it with its snapshots, so atelet's objectstore plugin
-gets 20 attempts (`AWS_MAX_ATTEMPTS`) instead of 3: with 3, a 60 s gateway outage during two such
-wakes deleted both orbs. Uploads from atelet to the gateway are plain HTTP inside the cluster:
-from a burst machine they cross your LAN unencrypted, unless K3s runs with
-`--flannel-backend=wireguard-native`.
+Uploads from atelet to the gateway are plain HTTP inside the cluster: from a burst machine they
+cross your LAN unencrypted, unless K3s runs with `--flannel-backend=wireguard-native`.
 
-The overlay sets these upload limits for a homelab store:
+### Snapshot timing
+
+Each pause writes the snapshot to the node's disk first, then atelet uploads it to the gateway.
+The overlay changes these atelet defaults for a homelab store:
 
 - **Upload time limit:** atelet cancels and retries an upload after `--snapshot-upload-timeout`
   plus the data it holds in the upload buffer at `--snapshot-upload-est-throughput-mib`, and
@@ -291,15 +300,22 @@ The overlay sets these upload limits for a homelab store:
   limit. With three busy `tiny` orbs, two uploads failed three times each that way and finished
   57 minutes after their pause. With one worker, the next upload waits in atelet's queue instead.
   The gateway also requests 250m CPU: at 50m on a busy node it took up to 7 minutes to assemble
-  one memory image.
+  one memory image. With both changes, three orbs paused together on a busy node uploaded one
+  after another in 19, 22 and 52 s, each on its first try.
+- **Local copy:** atelet keeps the latest snapshot on the node for `--snapshot-detach-delay`
+  (default 30m, here 24h). Until then a wake restores from that copy without touching the store,
+  and the orb is pinned to that node; if the node is full, the orb moves to another node and
+  restores from the store. Local copies are uncompressed, about 1 to 3 GB per paused `small`
+  orb, and atelet does not delete them early when the disk fills, so lower the delay on nodes
+  with little free disk.
 
 ## Memory snapshots
 
 Amp's provider asks for file-only snapshots: a resumed orb keeps its files, but its processes
 start again. Substrate's gVisor worker can also save process memory (`runsc checkpoint`), and
 [`provider.nix`](../provider.nix) turns that on. It also makes a pause return as soon
-as the snapshot is on the node's disk instead of after an upload to the gateway, so a pause
-takes a few seconds.
+as the snapshot is on the node's disk, while the upload to the gateway continues in the
+background, so a pause takes a few seconds instead of waiting for the upload.
 
 The provider has no setting for either, so the build replaces two exact strings in its `main.js`,
 plus three for the worker's memory (limit and request) and CPU and one for earlyoom. The build fails unless each string
