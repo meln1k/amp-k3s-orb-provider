@@ -165,10 +165,10 @@ let
     ])
 
     # atelet: K3s nodes have no EKS image credential provider, so drop its args and host mounts
-    # (as Substrate's kind overlay does) and pull the public images anonymously. Then the snapshot
-    # upload limit and the local copy's lifetime (see docs/reference.md, Snapshot timing). The
-    # objectstore plugin compresses uploads and decompresses downloads, so it gets a CPU share for
-    # busy nodes.
+    # (as Substrate's kind overlay does) and pull the public images anonymously. Then keep paused
+    # orbs on their node instead of uploading them, and the limits for the uploads still made (see
+    # docs/reference.md, Snapshot store). The objectstore plugin compresses uploads and
+    # decompresses downloads, so it gets a CPU share for busy nodes.
     (resource "DaemonSet" "ate-system" "atelet" [
       (initContainer "objectstore-plugin" (c:
         if c.resources.requests.cpu or null != "50m" then fail "objectstore-plugin requests ${c.resources.requests.cpu or "no"} CPU, expected 50m"
@@ -181,15 +181,22 @@ let
           (addEnv [{ name = "AWS_MAX_ATTEMPTS"; value = "20"; }])
           toGateway
         ]))
-      (container "atelet" (c: c // {
+      (container "atelet" (c: let never = "87600h"; in c // {
         args = withoutArg "--image-credential-provider-config=/run/image-credential-provider/config.yaml"
-          (withoutArg "--image-credential-provider-bin-dir=/run/image-credential-provider/bin" c.args) ++ [
+          (withoutArg "--image-credential-provider-bin-dir=/run/image-credential-provider/bin"
+            (withoutArg "--snapshot-upload-delay=5s" c.args)) ++ [
+          # Local snapshots only: atelet uploads a paused orb's snapshot after the upload delay
+          # (5s in the chart) and detaches it (uploads, then drops the local copy) after the
+          # detach delay (30m by default). Both must be above 0 and the upload delay may not
+          # exceed the detach delay, so 10 years stands for never. A detach Substrate asks for,
+          # when the orb's node is full or its gVisor build changed, still uploads.
+          "--snapshot-upload-delay=${never}"
+          "--snapshot-detach-delay=${never}"
           "--snapshot-upload-timeout=3m"
           "--snapshot-upload-est-throughput-mib=5"
           # One upload at a time: uploads share the plugin's 512 MiB buffer budget, and a second
           # one waits there on the clock, behind the first one's memory image, until its deadline passes.
           "--snapshot-upload-workers=1"
-          "--snapshot-detach-delay=24h"
         ];
         volumeMounts = withoutNamed "image-credential-provider-config" (withoutNamed "image-credential-provider-bin" c.volumeMounts);
       }))

@@ -1,4 +1,4 @@
-// A burst machine's shutdown waits until its orbs are paused and their snapshots are on the server
+// A burst machine's shutdown waits until its orbs are paused; their snapshots stay on its disk
 // (docs/reference.md, Machine roles). amp-orbs-shutdown-drain runs `shutdown-drain serve`
 // (nixos.nix), with k3s, busctl, systemd-inhibit, fgconsole, chvt and setfont on its PATH.
 //
@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -40,10 +39,6 @@ const (
 	// exits. After giveUpAfter, also while the API does not answer, the drain goes on without them.
 	deleteAfter = 10 * time.Minute
 	giveUpAfter = 20 * time.Minute
-	// A snapshot's upload counts as unknown after this long without atelet's metric.
-	metricGiveUp = 3 * time.Minute
-	// Zero readings in a row, 5 s apart: longer than atelet waits before an upload.
-	zerosNeeded = 3
 	poll        = 5 * time.Second
 )
 
@@ -128,55 +123,6 @@ func workers() ([]string, error) {
 		names = append(names, p.Metadata.Name)
 	}
 	return names, nil
-}
-
-// Seconds the oldest snapshot on this node has waited to be uploaded, 0 when none.
-func undurable() (int, error) {
-	id, err := run(nil, "k3s", "crictl", "pods", "--namespace", "ate-system", "--name", "atelet", "--state", "ready", "-q")
-	if err != nil {
-		return 0, err
-	}
-	ids := strings.Fields(string(id))
-	if len(ids) == 0 {
-		return 0, errors.New("atelet is not ready")
-	}
-	out, err := run(nil, "k3s", "crictl", "inspectp", ids[0])
-	if err != nil {
-		return 0, err
-	}
-	var pod struct {
-		Status struct{ Network struct{ IP string } }
-	}
-	if err := json.Unmarshal(out, &pod); err != nil || pod.Status.Network.IP == "" {
-		return 0, fmt.Errorf("no IP for atelet: %v", err)
-	}
-	client := http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get("http://" + pod.Status.Network.IP + ":9090/metrics")
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("atelet metrics: %s", resp.Status)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, err
-	}
-	const metric = "atelet_snapshot_undurable_age_max_seconds"
-	for line := range strings.Lines(string(body)) {
-		rest, ok := strings.CutPrefix(line, metric)
-		if !ok || (rest == "" || (rest[0] != '{' && rest[0] != ' ')) {
-			continue
-		}
-		f := strings.Fields(rest)
-		age, err := strconv.ParseFloat(f[len(f)-1], 64)
-		if err != nil {
-			return 0, err
-		}
-		return int(age), nil
-	}
-	return 0, errors.New(metric + " is missing")
 }
 
 func uncordon() error {
@@ -350,50 +296,7 @@ func drain() bool {
 		}
 		time.Sleep(poll)
 	}
-	logf("orbs paused after %d s; waiting for their snapshots to upload", int(time.Since(st.start).Seconds()))
-	st.phase = phaseUpload
-	st.age = -1
-	ui.show(st)
-
-	var unknownSince time.Time
-	for st.zeros < zerosNeeded {
-		if shutdownIs(false) {
-			cancel(ui, st)
-			return false
-		}
-		el := int(time.Since(st.start).Seconds())
-		age, err := undurable()
-		if err != nil {
-			st.zeros, st.age = 0, -1
-			if unknownSince.IsZero() {
-				unknownSince = time.Now()
-			}
-			if time.Since(unknownSince) >= metricGiveUp {
-				logf("ERROR: cannot read atelet_snapshot_undurable_age_max_seconds for 3 minutes (%v); shutting down without knowing whether snapshots are uploaded", err)
-				st.phase = phaseDone
-				st.note = "Cannot tell whether the snapshots are uploaded; shutting down."
-				ui.show(st)
-				ui.stop()
-				return true
-			}
-		} else {
-			unknownSince = time.Time{}
-			st.age = age
-			if age == 0 {
-				st.zeros++
-			} else {
-				st.zeros = 0
-				if el%30 < 5 {
-					logf("oldest snapshot not uploaded yet: %d s old", age)
-				}
-			}
-		}
-		ui.show(st)
-		if st.zeros < zerosNeeded {
-			time.Sleep(poll)
-		}
-	}
-	logf("snapshots uploaded after %d s; shutting down", int(time.Since(st.start).Seconds()))
+	logf("orbs paused after %d s; shutting down", int(time.Since(st.start).Seconds()))
 	st.phase = phaseDone
 	ui.show(st)
 	ui.stop()
@@ -436,7 +339,7 @@ func serve() {
 		fail(err)
 	}
 	fail(syscall.Exec(inhibit, []string{"systemd-inhibit", "--what=shutdown", "--mode=delay", "--who=amp-orbs",
-		"--why=Pausing orbs and uploading their snapshots", self, "watch"}, os.Environ()))
+		"--why=Pausing orbs", self, "watch"}, os.Environ()))
 }
 
 func fail(err error) {

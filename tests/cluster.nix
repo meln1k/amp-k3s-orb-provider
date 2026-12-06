@@ -7,9 +7,8 @@
 # - what an agent (amp:<user>) may do, and the ValidatingAdmissionPolicies around it;
 # - amp-orbs-ckpt-memory lifts memory.high on a checkpoint cgroup;
 # - an orb worker, a Burstable pod, may swap (LimitedSwap);
-# - the burst machine's shutdown drain against the real API, with the kubelet's credentials, and
-#   a stand-in for atelet's metrics page (the real atelet needs Substrate's images); then the
-#   server deletes its NotReady Node, and its next boot registers it again;
+# - the burst machine's shutdown drain against the real API, with the kubelet's credentials; its
+#   Node stays while it is off, and its next boot uncordons it;
 # - the server drops a stale amp-* manifest link before K3s starts.
 # Run it with KVM, as tests/flake.nix says.
 { pkgs }:
@@ -22,17 +21,6 @@ let
     tag = "local";
     copyToRoot = pkgs.buildEnv { name = "test-image-env"; paths = [ pkgs.tini pkgs.coreutils ]; };
     config.Entrypoint = [ "/bin/tini" "--" ];
-  };
-  # Serves a metrics page like atelet's: the metric, then many KB of other series.
-  ateletImage = pkgs.dockerTools.buildImage {
-    name = "test.local/atelet";
-    tag = "local";
-    copyToRoot = pkgs.buildEnv { name = "test-atelet-env"; paths = [ pkgs.busybox ]; };
-    config.Cmd = [ "/bin/sh" "-c" ''
-      mkdir -p /www
-      { echo 'atelet_snapshot_undurable_age_max_seconds{otel_scope_name="atelet"} 40'; seq 20000 | sed 's/^/# padding /'; } > /www/metrics
-      exec httpd -f -p 9090 -h /www
-    '' ];
   };
 
   # A pod that passes the restricted Pod Security level of apps and tasks.
@@ -104,23 +92,6 @@ let
         resources = { requests.memory = "256Mi"; limits.memory = c.limit; };
       }) [ { name = "main"; limit = "384Mi"; } { name = "equal"; limit = "256Mi"; } ];
     };
-    atelet = {
-      apiVersion = "v1";
-      kind = "Pod";
-      # The drain finds it as it finds atelet: crictl's --name atelet matches it.
-      metadata = { name = "atelet-fake"; namespace = "ate-system"; labels.app = "atelet-fake"; };
-      spec = {
-        nodeName = "burst";
-        terminationGracePeriodSeconds = 1;
-        containers = [{
-          name = "main";
-          image = "test.local/atelet:local";
-          imagePullPolicy = "Never";
-          # The name ate-system's ate-system-observability NetworkPolicy lets in.
-          ports = [{ name = "prometheus"; containerPort = 9090; }];
-        }];
-      };
-    };
     app = pod "apps" "app" { };
     task = pod "tasks" "task" { };
     taskOnly = pod "tasks" "task-only" {
@@ -159,7 +130,7 @@ let
     services.k3s = {
       # The module needs 1.36+ on the server (nixos.nix); the pinned nixpkgs' default is 1.35.
       package = pkgs.k3s_1_36;
-      images = [ config.services.k3s.package.airgap-images testImage ateletImage ];
+      images = [ config.services.k3s.package.airgap-images testImage ];
       # The test network is eth1; eth0 only carries the driver's default route.
       extraFlags = [ "--flannel-iface eth1" ];
     };
@@ -179,7 +150,6 @@ pkgs.testers.runNixOSTest {
       imports = [ (common "server") ];
       services.amp-orbs.appsDomain = "apps.test";
       services.k3s.tokenFile = token;
-      systemd.services.amp-orbs-forget-burst.environment.AFTER = "20";
       # Stand-ins for the credentials of README, step 2.
       systemd.tmpfiles.rules = map (f: "f /var/lib/amp-orbs/${f} 0600 root root - test")
         [ "orb-provider-token" "cloudflare-api-token" "ts-oauth-client-id" "ts-oauth-client-secret" ];
@@ -346,14 +316,11 @@ pkgs.testers.runNixOSTest {
         burst.wait_until_succeeds(f"[ $(cat {d}/memory.high) = max ]", timeout=30)
         burst.succeed(f"rmdir {d}")
 
-    with subtest("a burst machine's shutdown cordons it, evicts tasks and waits for its orbs and snapshots"):
+    with subtest("a burst machine's shutdown cordons it, evicts tasks and waits for its orbs"):
         burst.wait_until_succeeds("systemd-inhibit --list --no-legend | grep -q 'amp-orbs.*shutdown.*delay'", timeout=120)
         burst.succeed("systemd-inhibit --list --no-legend | grep -q 'amp-orbs.*sleep.*block'")
-        # The stand-in replaces the real atelet, which comes up offline only now and then.
-        kc("-n ate-system patch daemonset atelet --type merge -p '{\"spec\":{\"template\":{\"spec\":{\"nodeSelector\":{\"test/no-atelet\":\"true\"}}}}}'")
-        server.wait_until_succeeds("! k3s kubectl -n ate-system get pods -l app=atelet --field-selector spec.nodeName=burst -o name | grep -q .", timeout=120)
-        apply("${manifests.atelet}")
-        assert node_of("ate-system", "atelet-fake") == "burst"
+        # Workers from earlier subtests may still be terminating; the drain would count them.
+        server.wait_until_succeeds("! k3s kubectl -n amp-orbs get pods -l ate.dev/worker-pool -o name | grep -q .", timeout=60)
         apply("${manifests.drainTask}")
         assert node_of("tasks", "drain-task") == "burst"
         apply("${manifests.worker}")
@@ -364,31 +331,25 @@ pkgs.testers.runNixOSTest {
         server.wait_until_succeeds("! k3s kubectl -n tasks get pod drain-task", timeout=90)
         burst.wait_until_succeeds("journalctl -u amp-orbs-shutdown-drain | grep -q 'evicted task pod drain-task'")
         burst.succeed("sleep 15")  # still up while the worker remains
-        burst.succeed("journalctl -u amp-orbs-shutdown-drain | grep -q 'waiting for orbs to pause: 1 workers left'")
+        # The drain logs its count in the first 5 s of every 30, so wait for the next line.
+        burst.wait_until_succeeds("journalctl -u amp-orbs-shutdown-drain | grep -q 'waiting for orbs to pause: 1 workers left'", timeout=40)
         kc("-n amp-orbs delete pod worker --wait=false")
-        burst.wait_until_succeeds("journalctl -u amp-orbs-shutdown-drain | grep -q 'orbs paused after'", timeout=60)
-        # Still up while a snapshot waits, reading the multi-KB page through the pod's IP.
-        burst.wait_until_succeeds("journalctl -u amp-orbs-shutdown-drain | grep -q 'oldest snapshot not uploaded yet: 40 s old'", timeout=60)
-        kc("-n ate-system exec atelet-fake -- sed -i 's/} 40$/} 0/' /www/metrics")
         # Checked after the next boot: the machine powers down milliseconds after the line.
         burst.wait_for_shutdown()
 
-    with subtest("the server deletes the Node of a burst machine its drain shut down"):
-        server.wait_until_succeeds("! k3s kubectl get node burst", timeout=300)
-        server.succeed("journalctl -u amp-orbs-forget-burst | grep -q 'deleted node burst'")
+    with subtest("the Node of a burst machine that is off stays, NotReady"):
+        server.wait_until_succeeds("[ \"$(k3s kubectl get node burst -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" != True ]", timeout=300)
+        assert node_json("burst")["metadata"]["annotations"].get("amp-orbs/drained-by") == "shutdown"
 
-    with subtest("its next boot registers it again, uncordoned, with its labels"):
+    with subtest("its next boot makes it Ready again, uncordoned, with its labels"):
         burst.start()
-        burst.succeed("journalctl -b -1 -u amp-orbs-shutdown-drain | grep -q 'snapshots uploaded after'")
+        burst.succeed("journalctl -b -1 -u amp-orbs-shutdown-drain | grep -q 'orbs paused after .* s; shutting down'")
         server.wait_until_succeeds("k3s kubectl wait --for=condition=Ready node/burst --timeout=10s", timeout=300)
         server.wait_until_succeeds("[ -z \"$(k3s kubectl get node burst -o jsonpath='{.spec.unschedulable}')\" ]", timeout=300)
         j = node_json("burst")
         assert "amp-orbs/drained-by" not in j["metadata"].get("annotations", {})
         for k, v in {"amp-orbs/role": "burst", "amp-orbs/prefer-orbs": "true", "ate.dev/sandboxClass": "gvisor"}.items():
             assert j["metadata"]["labels"].get(k) == v, j["metadata"]["labels"]
-        # Up again and unmarked, so the server leaves it alone.
-        server.succeed("sleep 40")
-        server.succeed("k3s kubectl get node burst")
 
     with subtest("the server drops a stale manifest link before K3s starts"):
         m = "/var/lib/rancher/k3s/server/manifests"
