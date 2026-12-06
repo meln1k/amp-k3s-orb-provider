@@ -603,13 +603,22 @@ every node pulls from it.
 The CPU quota matches the current task-capable nodes' combined allocatable CPU (31 + 47), not
 capacity reserved for tasks. Size Job parallelism below it to leave room for orbs and host activity.
 
-Tasks share burst machines with orbs; task-only machines never take orbs. Under CPU contention,
-pods share CPU in proportion to their requests. Tasks have no special priority or CPU limit,
-so account for their reservations when leaving room for orb workers. A burst machine's shutdown
-evicts its task pods first (see [Machine roles](#machine-roles)): the skill's Jobs count that as
-a disruption, not a failure, and run them again on another task-capable machine, from the start,
-once there is room. The pods get their termination grace period while the orbs pause.
-Not tested yet on a burst machine.
+Tasks share burst machines with orbs; task-only machines never take orbs. Under CPU contention, pods
+share CPU in proportion to their requests. Tasks run at the lowest priority: the mutating admission
+policy `amp-tasks-priority` gives every pod in `tasks` the PriorityClass `amp-tasks` (-1000),
+whatever it asks for, and every other pod has priority 0 (orb workers among them) or higher (atelet
+and K3s's system pods). So an orb worker that fits on no machine evicts enough tasks on a burst
+machine to fit there (the scheduler's preemption), after their termination grace period, and a
+pending worker schedules before pending tasks. A worker that fits elsewhere, such as on the server,
+goes there and evicts nothing, even when it would rather be on a `preferOrbs` machine. Orb workers
+are not raised above 0 instead, since they would then evict apps and the shared services too. The
+policy's API is stable from Kubernetes 1.36, which the server needs.
+
+Tasks are evicted by an orb that needs room, as above, and by a burst machine's shutdown, which
+evicts its task pods first (see [Machine roles](#machine-roles)). Either way the skill's Jobs
+count it as a disruption, not a failure, and run the pods again on a task-capable machine, from
+the start, once there is room. On shutdown the pods get their termination grace period while the
+orbs pause. The shutdown eviction is not tested yet on a burst machine.
 
 The registry prunes itself every Sunday at 03:00 UTC. The CronJob `registry-prune` records every
 image the `apps` and `tasks` namespaces still name (pods, Deployments with their rollback

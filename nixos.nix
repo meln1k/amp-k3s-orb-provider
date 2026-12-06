@@ -176,6 +176,10 @@ in
         # atelet mounts each orb's rootfs with overlayfs "lowerdir+": 6.7+, or 6.6.23+ (backport).
         assertion = cfg.role == "tasks" || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.6.23";
         message = "services.amp-orbs needs Linux 6.7+ or 6.6.23+ (overlayfs lowerdir+); set boot.kernelPackages.";
+      } {
+        # platform/tasks.yaml's MutatingAdmissionPolicy is admissionregistration.k8s.io/v1 from 1.36.
+        assertion = server -> lib.versionAtLeast k3s.version "1.36";
+        message = "services.amp-orbs needs K3s 1.36+ on the server; set services.k3s.package = pkgs.k3s_1_36.";
       }];
 
       boot.kernel.sysctl = {

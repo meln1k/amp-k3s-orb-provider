@@ -52,6 +52,10 @@ let
       }];
     };
   } extra;
+  # The pod p with each container requesting n CPUs.
+  cpus = n: p: lib.recursiveUpdate p {
+    spec.containers = map (c: lib.recursiveUpdate c { resources.requests.cpu = toString n; }) p.spec.containers;
+  };
   # Shaped like an orb worker as the patched provider makes it (provider.nix): only on gVisor
   # nodes, preferring amp-orbs/prefer-orbs=true with weight 100, no toleration for the taints.
   # Without the preference: the same worker before the patch.
@@ -129,6 +133,12 @@ let
     };
     registryPod = pod "registry" "probe" { };
     worker = lib.recursiveUpdate (orbWorker "worker") { spec.nodeName = "burst"; };
+    # Both may run only on the burst machine (3 allocatable CPUs), where they do not fit together.
+    # The task asks for the highest class; it gets amp-tasks all the same.
+    bigTask = cpus 2 (pod "tasks" "big-task" {
+      spec = { nodeSelector."kubernetes.io/hostname" = "burst"; priorityClassName = "system-cluster-critical"; };
+    });
+    bigWorker = cpus 2 (lib.recursiveUpdate (orbWorker "big-worker") { spec.nodeSelector."kubernetes.io/hostname" = "burst"; });
     svcOk = { apiVersion = "v1"; kind = "Service"; metadata = { name = "ok"; namespace = "apps"; }; spec.ports = [{ port = 80; }]; };
     svcExternalIPs = { apiVersion = "v1"; kind = "Service"; metadata = { name = "ext"; namespace = "apps"; }; spec = { ports = [{ port = 80; }]; externalIPs = [ "192.168.1.5" ]; }; };
     svcTailscale = { apiVersion = "v1"; kind = "Service"; metadata = { name = "ts"; namespace = "apps"; annotations."tailscale.com/expose" = "true"; }; spec.ports = [{ port = 80; }]; };
@@ -147,6 +157,8 @@ let
     virtualisation = { cores = if role == "apps" then 2 else 4; memorySize = if role == "server" then 4096 else 2048; diskSize = 6144; };
     services.amp-orbs = { enable = true; inherit role; nodeIP = config.networking.primaryIPAddress; };
     services.k3s = {
+      # The module needs 1.36+ on the server (nixos.nix); the pinned nixpkgs' default is 1.35.
+      package = pkgs.k3s_1_36;
       images = [ config.services.k3s.package.airgap-images testImage ateletImage ];
       # The test network is eth1; eth0 only carries the driver's default route.
       extraFlags = [ "--flannel-iface eth1" ];
@@ -304,6 +316,17 @@ pkgs.testers.runNixOSTest {
             assert status == 0, out
         # The Role and RoleBinding policies apply to agents only, not to the platform's admins.
         apply("${manifests.roleSecrets}")
+
+    with subtest("tasks get the lowest priority, and an orb worker with no room evicts them"):
+        status, out = agent("apply -f ${manifests.bigTask}")
+        assert status == 0, out
+        assert node_of("tasks", "big-task") == "burst"
+        got = kc("-n tasks get pod big-task -o jsonpath='{.spec.priorityClassName} {.spec.priority}'").strip()
+        assert got == "amp-tasks -1000", got
+        apply("${manifests.bigWorker}")
+        assert node_of("amp-orbs", "big-worker") == "burst"
+        server.wait_until_succeeds("k3s kubectl -n tasks get events --field-selector involvedObject.name=big-task,reason=Preempted -o name | grep -q .", timeout=60)
+        kc("-n amp-orbs delete pod big-worker --wait=false")
 
     with subtest("an orb worker may swap"):
         apply("${manifests.swapWorker}")

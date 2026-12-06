@@ -381,7 +381,9 @@ runs as a Job in the namespace `tasks`, on burst and task-only machines, never o
 or apps machine. Build and push its image as in Build and push, and set `REF` as in Deploy. While
 all task-capable machines are off, its pods stay Pending: tell the user to boot one. A burst
 machine's shutdown evicts its task pods, and the Job runs them again from the start, so write
-results somewhere outside the pod (logs, or the internet) as they come.
+results somewhere outside the pod (logs, or the internet) as they come. Tasks also run at the
+lowest priority, so an orb that finds no room elsewhere evicts task pods, and the Job runs those
+again from the start too.
 
 ```sh
 NAME=sweep-$(date +%s)
@@ -395,7 +397,7 @@ spec:
   completionMode: Indexed
   backoffLimitPerIndex: 1
   ttlSecondsAfterFinished: 86400
-  podFailurePolicy:        # a burst machine's shutdown does not count as a failure
+  podFailurePolicy:        # a shutdown or an orb's eviction does not count as a failure
     rules: [{action: Ignore, onPodConditions: [{type: DisruptionTarget, status: "True"}]}]
   template:
     spec:

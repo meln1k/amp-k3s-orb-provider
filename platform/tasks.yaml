@@ -14,6 +14,52 @@ metadata:
   labels:
     pod-security.kubernetes.io/enforce: restricted
 ---
+# Tasks rank below every other pod, which have priority 0 (orb workers among them) or higher, so an
+# orb worker that fits nowhere else evicts tasks to make room (the scheduler's preemption), and a
+# pending worker schedules before pending tasks. Only tasks are lowered: raising orb workers instead
+# would let them evict apps and the shared services too.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: amp-tasks
+value: -1000
+description: Compute tasks in the tasks namespace; orb workers evict them when out of room.
+---
+# Every pod in tasks gets the class above, whatever it asks for, so a task never needs to name
+# it and cannot pick a higher one. The class is the policy's parameter (the binding's paramRef).
+# The priority admission plugin has already set the pod's priority from its own class (or 0)
+# when this runs and checks it again after, so the policy sets the class's value too.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: amp-tasks-priority
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  paramKind: {apiVersion: scheduling.k8s.io/v1, kind: PriorityClass}
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: tasks}
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods]
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >-
+        Object{spec: Object.spec{priorityClassName: params.metadata.name, priority: params.value}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: amp-tasks-priority
+spec:
+  policyName: amp-tasks-priority
+  # Without the class, pods in tasks are refused rather than created at priority 0.
+  paramRef: {name: amp-tasks, parameterNotFoundAction: Deny}
+---
 # Containers that set nothing get 1 CPU and 1 GiB, a memory limit equal to their request and no
 # CPU limit. Under contention, CPU time is shared in proportion to requests.
 apiVersion: v1

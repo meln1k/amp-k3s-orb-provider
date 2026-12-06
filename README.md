@@ -66,10 +66,11 @@ use `sudo k3s kubectl`.
 ### 1. The machines
 
 Each machine needs NixOS on x86_64, **kernel 6.7+ or 6.6.23+** (the module refuses older ones; set
-`boot.kernelPackages = pkgs.linuxPackages_latest;` if needed), outbound HTTPS, and 16 GB of memory
-or more (`free -g` shows 15): each running orb reserves its size plus 128 MiB. The module opens
-6443/tcp, 10250/tcp and 8472/udp for the other machines; on a machine with a public IP, block
-them in its provider's firewall.
+`boot.kernelPackages = pkgs.linuxPackages_latest;` if needed), on the server **K3s 1.36+** (the
+module refuses older ones; set `services.k3s.package = pkgs.k3s_1_36;` if needed), outbound
+HTTPS, and 16 GB of memory or more (`free -g` shows 15): each running orb reserves its size plus
+128 MiB. The module opens 6443/tcp, 10250/tcp and 8472/udp for the other machines; on a machine
+with a public IP, block them in its provider's firewall.
 
 Task-only machines (`role = "tasks"`) need memory sized for their jobs rather than orbs and do not require the orb-specific kernel version above.
 
