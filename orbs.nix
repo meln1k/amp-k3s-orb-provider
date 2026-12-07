@@ -97,9 +97,10 @@ let
   addEnv = env: c: c // { env = (c.env or [ ]) ++ env; };
 
   s3 = name: key: { inherit name; valueFrom.secretKeyRef = { name = "orb-snapshots-s3"; inherit key; }; };
-  # Snapshots go to the in-cluster S3 gateway (versitygw.nix) instead of AWS S3.
+  # Snapshots go to an in-cluster S3 gateway instead of AWS S3: the Versity gateway on the server's
+  # disk (versitygw.nix), or with snapshots.garage.serve Garage on the NAS (garage.nix).
   toGateway = addEnv [
-    { name = "AWS_ENDPOINT_URL"; value = "http://versitygw.ate-system.svc:7070"; }
+    { name = "AWS_ENDPOINT_URL"; value = if cfg.snapshots.garage.serve then "http://garage.ate-system.svc:3900" else "http://versitygw.ate-system.svc:7070"; }
     { name = "AWS_S3_USE_PATH_STYLE"; value = "true"; }
     (s3 "AWS_ACCESS_KEY_ID" "AWS_ACCESS_KEY_ID")
     (s3 "AWS_SECRET_ACCESS_KEY" "AWS_SECRET_ACCESS_KEY")
@@ -224,4 +225,5 @@ let
       }) r
     else r;
 in
-namespaces ++ map onServer (lib.pipe (map unhook chartResources ++ import ./versitygw.nix { inherit s3; }) patches)
+namespaces ++ map onServer (lib.pipe (map unhook chartResources ++ import ./versitygw.nix { inherit s3; }
+  ++ lib.optionals cfg.snapshots.garage.enable (import ./garage.nix { inherit pkgs s3; nas = cfg.backups.nas // lib.optionalAttrs (cfg.snapshots.garage.nasPath != null) { path = cfg.snapshots.garage.nasPath; }; }).resources) patches)

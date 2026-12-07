@@ -81,6 +81,10 @@ let
       secret backups litestream-key --from-file=litestream.key
       secret apps litestream --from-env-file=litestream-s3.env
     ''}
+    ${lib.optionalString cfg.snapshots.garage.enable ''
+      # The NAS snapshot store encrypts paused orbs with the backups' key (garage.nix).
+      secret ate-system orb-snapshots-key --from-file=litestream.key
+    ''}
 
     # CoreDNS reads the custom server blocks only when it starts, so restart it after a change.
     out=$(kubectl apply -f ${platform ./platform/coredns-custom.yaml})
@@ -162,6 +166,28 @@ in
         Null: no backup gateway.
       '';
     };
+    snapshots.garage = {
+      enable = lib.mkEnableOption ''
+        Garage on the server, storing snapshots on backups.nas, encrypted with litestream.key
+        (garage.nix). On its own it only runs next to the Versity gateway, empty, so snapshots can
+        be copied into it; snapshots.garage.serve then points orbs at it
+      '';
+      serve = lib.mkEnableOption ''
+        storing and reading paused orbs in Garage instead of the Versity gateway on the server's
+        disk. Copy the existing snapshots over first, or every orb whose snapshot stays behind
+        fails to wake and is deleted
+      '';
+      nasPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/k8s_s3_storage";
+        description = ''
+          The export's path for Garage's NFS mount, when it differs from backups.nas.path: a NAS
+          that serves NFSv4 under another path than NFSv3, such as a UniFi UNAS. The kubelet
+          mounts without a version, so the path picks it. Null: backups.nas.path.
+        '';
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -172,6 +198,12 @@ in
       } {
         assertion = cfg.monitoring.enable -> server;
         message = "services.amp-orbs.monitoring.enable is for the server only.";
+      } {
+        assertion = cfg.snapshots.garage.enable -> server && cfg.backups.nas != null;
+        message = "services.amp-orbs.snapshots.garage.enable is for the server only and needs backups.nas.";
+      } {
+        assertion = cfg.snapshots.garage.serve -> cfg.snapshots.garage.enable;
+        message = "services.amp-orbs.snapshots.garage.serve needs snapshots.garage.enable.";
       } {
         # atelet mounts each orb's rootfs with overlayfs "lowerdir+": 6.7+, or 6.6.23+ (backport).
         assertion = cfg.role == "tasks" || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.6.23";
@@ -372,7 +404,11 @@ in
         '')
       ];
       networking.firewall.allowedTCPPorts = [ 6443 ];
-      # The kubelet mounts the NAS for the backup gateway (backups.nix).
+      # Garage's image, built here and imported by K3s (garage.nix).
+      services.k3s.images = lib.mkIf cfg.snapshots.garage.enable [
+        (import ./garage.nix { inherit pkgs; nas = null; s3 = null; }).image
+      ];
+      # The kubelet mounts the NAS for the backup gateway (backups.nix) and Garage (garage.nix).
       boot.supportedFilesystems = lib.mkIf (cfg.backups.nas != null) [ "nfs" ];
 
       # A burst machine whose drain finished stays in the cluster as a NotReady node, and an orb
