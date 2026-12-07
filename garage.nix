@@ -28,6 +28,9 @@ let
     block_size = "16MiB"
     # Snapshots are already zstd-compressed.
     compression_level = "none"
+    # Blocks waiting to be written to the NAS are held in memory; past this, uploads wait. The
+    # default (256 MiB) plus two 32 MiB-part uploads at 100 MiB/s outran the 1 GiB limit.
+    block_ram_buffer_max = "128MiB"
     rpc_bind_addr = "127.0.0.1:3901"
     rpc_public_addr = "127.0.0.1:3901"
     rpc_secret_file = "/meta/rpc_secret"
@@ -114,8 +117,9 @@ in
                 failureThreshold = 30;
               };
               resources = {
-                requests = { cpu = "250m"; memory = "128Mi"; };
-                limits.memory = "1Gi";
+                # It held 880 MB copying two uploads at once into a slow NAS, and was OOM-killed at 1 GiB.
+                requests = { cpu = "250m"; memory = "512Mi"; };
+                limits.memory = "3Gi";
               };
               volumeMounts = [
                 { name = "data"; mountPath = "/cipher"; subPath = "orb-snapshots"; }
