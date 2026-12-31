@@ -6,12 +6,12 @@
 # a new chart renamed or removed it, so a chart upgrade cannot drop a patch silently.
 { lib, pkgs, cfg, kubernetesVersion }:
 let
-  version = "0.20261218.1257"; # the chart the overlay is checked against
+  version = "0.20261231.432"; # the chart the overlay is checked against
 
   chart = pkgs.runCommand "orb-provider-chart-${version}.tgz" {
     nativeBuildInputs = [ pkgs.kubernetes-helm ];
     outputHashMode = "flat";
-    outputHash = "sha256-R1Xq7PQjgPSX3EUxjFb7Wf6Q97EysbEC1UrFvQMOy3U=";
+    outputHash = "sha256-+Bf68RPOjWOUWNJSjr4bXltmmwC7K3cTViHkR4hKJBs=";
     SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   } ''
     export HOME=$TMPDIR

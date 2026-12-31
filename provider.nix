@@ -11,7 +11,7 @@ let
   original = pkgs.runCommand "amp-orb-provider-main-${builtins.substring 0 16 (builtins.hashString "sha256" image)}.js" {
     nativeBuildInputs = [ pkgs.crane pkgs.gnutar ];
     outputHashMode = "flat";
-    outputHash = "sha256-heJJ8EuF2UQoHeco6cKqatXSJOe7cdveuCsz+duHOGQ=";
+    outputHash = "sha256-zKsOQWSy6bLJghpSJra07oXgy6m7QFcX0iBsMFSVIUY=";
     SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   } ''
     export HOME=$TMPDIR
@@ -84,7 +84,7 @@ let
     [ "template:{nodeSelector:r,tolerations:n," ''template:{nodeSelector:r,tolerations:n,nodeAffinity:{preferredDuringSchedulingIgnoredDuringExecution:[{weight:100,preference:{matchExpressions:[{key:"amp-orbs/prefer-orbs",operator:"In",values:["true"]}]}}]},'' ]
     # The pool shrinks to its warm workers after 1 minute oversized instead of 10, so idle
     # workers stop holding their requests and a pending worker that is no longer needed goes.
-    [ ",Cut=6e5," ",Cut=6e4," ]
+    [ ",Iut=6e5," ",Iut=6e4," ]
     # Orbs start earlyoom, install kubectl and set up SSH to GitHub, then start orbd.
     [ ''command:["/opt/orbd/orbd"]'' "command:${builtins.toJSON [ "/bin/sh" "-c" start ]}" ]
   ];
